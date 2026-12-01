@@ -89,18 +89,22 @@ export function TopdooStudioView() {
   const [studioProjectsList, setStudioProjectsList] = useState(initialStudioProjects);
 
   // Voicebox Studio State
+  const DEFAULT_CLONE_REF_TEXT = 'Xin chào, tôi đang tạo bản sao giọng nói AI cá nhân hóa trên nền tảng Topdoo Studio để phục vụ sản xuất nội dung chuyên nghiệp.';
   const [voiceStudioTab, setVoiceStudioTab] = useState('tts'); // 'tts' | 'clone' | 'quickstart'
   const [ttsScript, setTtsScript] = useState('Chào mừng bạn đến với Topdoo Studio! Hệ thống đã tích hợp Voicebox AI giúp bạn nhân bản giọng nói và lồng tiếng tự động.');
   const [hasCustomScript, setHasCustomScript] = useState(false);
   const [ttsSpeed, setTtsSpeed] = useState(1.0);
   const [ttsPitch, setTtsPitch] = useState(1.0);
+  const [useOmniVoiceHD, setUseOmniVoiceHD] = useState(false);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
+  const [synthProgress, setSynthProgress] = useState(null);
   const [lastSpeechResult, setLastSpeechResult] = useState(null);
 
   // Clone Voice State
   const [cloneName, setCloneName] = useState('');
   const [cloneGender, setCloneGender] = useState('auto');
   const [cloneDesc, setCloneDesc] = useState('');
+  const [cloneRefText, setCloneRefText] = useState(DEFAULT_CLONE_REF_TEXT);
   const [cloneFileName, setCloneFileName] = useState('');
   const [cloneAudioFile, setCloneAudioFile] = useState(null);
   const [samplePreviewUrl, setSamplePreviewUrl] = useState('');
@@ -229,13 +233,17 @@ export function TopdooStudioView() {
       return;
     }
     setIsSynthesizing(true);
+    setSynthProgress(null);
     const res = await generateVoiceSpeech({
       text: ttsScript,
       profileId: activeVoiceProfile?.id,
       speed: ttsSpeed,
-      pitch: ttsPitch
+      pitch: ttsPitch,
+      useOmniVoice: Boolean(activeVoiceProfile?.hasOmniVoice || useOmniVoiceHD),
+      onProgress: (prog) => setSynthProgress(prog)
     });
     setIsSynthesizing(false);
+    setSynthProgress(null);
     if (res.success) {
       setLastSpeechResult(res);
     }
@@ -252,14 +260,18 @@ export function TopdooStudioView() {
     e.stopPropagation();
     setActiveVoiceProfile(profile);
     setIsSynthesizing(true);
+    setSynthProgress(null);
     const sample = profile.sampleText || profile.description;
     const res = await generateVoiceSpeech({
       text: sample,
       profileId: profile.id,
       speed: 1.0,
-      pitch: 1.0
+      pitch: 1.0,
+      useOmniVoice: Boolean(profile?.hasOmniVoice),
+      onProgress: (prog) => setSynthProgress(prog)
     });
     setIsSynthesizing(false);
+    setSynthProgress(null);
     if (res.success) {
       setLastSpeechResult(res);
     }
@@ -280,12 +292,14 @@ export function TopdooStudioView() {
       voiceName: cloneName,
       sampleAudioBlob: cloneAudioFile,
       description: cloneDesc || '',
-      gender: cloneGender
+      gender: cloneGender,
+      refText: cloneRefText
     });
     setIsCloningVoice(false);
     if (res.success) {
       setCloneName('');
       setCloneDesc('');
+      setCloneRefText(DEFAULT_CLONE_REF_TEXT);
       clearCloneAudio();
       if (res.profile?.sampleText) {
         setTtsScript(res.profile.sampleText);
@@ -1013,8 +1027,8 @@ export function TopdooStudioView() {
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                               <span style={{ fontSize: 14, fontWeight: 700, color: isSelected ? '#7C3AED' : '#0F172A' }}>{p.name}</span>
                               {p.isCloned && (
-                                <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 4, backgroundColor: '#FEE2E2', color: '#DC2626' }}>
-                                  Cloned
+                                <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 6px', borderRadius: 4, backgroundColor: p.hasOmniVoice ? '#EDE9FE' : '#FEE2E2', color: p.hasOmniVoice ? '#6D28D9' : '#DC2626' }}>
+                                  {p.hasOmniVoice ? 'OmniVoice Clone' : 'Cloned'}
                                 </span>
                               )}
                               <span style={{ fontSize: 11, color: '#64748B' }}>({p.gender})</span>
@@ -1208,6 +1222,49 @@ export function TopdooStudioView() {
                   </div>
                 </div>
 
+                {/* OmniVoice Neural Engine Mode Banner / Toggle */}
+                {activeVoiceProfile?.hasOmniVoice ? (
+                  <div style={{
+                    padding: '8px 12px',
+                    borderRadius: 10,
+                    backgroundColor: '#EEF2FF',
+                    border: '1px solid #C7D2FE',
+                    fontSize: 12,
+                    color: '#3730A3',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8
+                  }}>
+                    <Sparkles size={15} />
+                    <span>
+                      <strong>OmniVoice Zero-Shot Neural Clone:</strong> Đang sử dụng mô hình Q4_K_M + mã RVQ gốc (xử lý CPU ~45–90s để tái tạo đúng chất giọng).
+                    </span>
+                  </div>
+                ) : voiceboxHealth?.omnivoiceReady && (
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 12px',
+                    borderRadius: 10,
+                    backgroundColor: useOmniVoiceHD ? '#F5F3FF' : '#F8FAFC',
+                    border: `1px solid ${useOmniVoiceHD ? '#C4B5FD' : '#E2E8F0'}`,
+                    fontSize: 12,
+                    color: '#334155',
+                    cursor: 'pointer'
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={useOmniVoiceHD}
+                      onChange={(e) => setUseOmniVoiceHD(e.target.checked)}
+                      style={{ accentColor: '#7C3AED', width: 15, height: 15, cursor: 'pointer' }}
+                    />
+                    <span>
+                      <strong>Chế độ OmniVoice Neural HD</strong> (giọng tự nhiên chuẩn studio hơn • xử lý CPU ~45–90s; bỏ chọn để đọc tức thì &lt;1s)
+                    </span>
+                  </label>
+                )}
+
                 {/* Action Buttons */}
                 <div className="studio-voice-actions-group">
                   <button
@@ -1233,7 +1290,11 @@ export function TopdooStudioView() {
                     }}
                   >
                     {isSynthesizing ? <RefreshCw size={16} className="animate-spin" /> : <Volume2 size={16} />}
-                    <span>{isSynthesizing ? 'Đang tạo âm thanh...' : `Phát Giọng ${activeVoiceProfile?.name || 'AI'} (-5 credits)`}</span>
+                    <span>
+                      {isSynthesizing
+                        ? (synthProgress ? `Đang tổng hợp OmniVoice... ${synthProgress.progress || 0}%` : 'Đang tạo âm thanh...')
+                        : `Phát Giọng ${activeVoiceProfile?.name || 'AI'} (-5 credits)`}
+                    </span>
                   </button>
 
                   {(isSpeaking || isSynthesizing) && (
@@ -1242,6 +1303,7 @@ export function TopdooStudioView() {
                       onClick={() => {
                         stopVoiceSpeech();
                         setIsSynthesizing(false);
+                        setSynthProgress(null);
                       }}
                       style={{
                         padding: '12px 18px',
@@ -1262,6 +1324,28 @@ export function TopdooStudioView() {
                     </button>
                   )}
                 </div>
+
+                {isSynthesizing && synthProgress && (
+                  <div style={{
+                    padding: '10px 14px',
+                    borderRadius: 10,
+                    backgroundColor: '#F5F3FF',
+                    border: '1px solid #DDD6FE'
+                  }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, color: '#5B21B6', marginBottom: 6 }}>
+                      <span>{synthProgress.detail}</span>
+                      <span>{synthProgress.progress || 0}%</span>
+                    </div>
+                    <div style={{ width: '100%', height: 6, borderRadius: 99, backgroundColor: '#EDE9FE', overflow: 'hidden' }}>
+                      <div style={{
+                        width: `${Math.max(4, Math.min(100, synthProgress.progress || 0))}%`,
+                        height: '100%',
+                        backgroundColor: '#7C3AED',
+                        transition: 'width 0.4s ease'
+                      }} />
+                    </div>
+                  </div>
+                )}
 
                 {/* Audio Status Card & Visualizer */}
                 {lastSpeechResult && (
@@ -1437,6 +1521,20 @@ export function TopdooStudioView() {
                   }}>
                     <strong>💡 Câu gợi ý đọc mẫu khi ghi âm:</strong>{' '}
                     “Xin chào, tôi đang tạo bản sao giọng nói AI cá nhân hóa trên nền tảng Topdoo Studio để phục vụ sản xuất nội dung chuyên nghiệp.”
+                  </div>
+
+                  {/* Reference Transcript for OmniVoice Zero-shot RVQ */}
+                  <div style={{ marginBottom: 12 }}>
+                    <label style={{ display: 'block', fontSize: 12.5, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                      Lời Thoại Trong Mẫu Âm Thanh (Ref Text — Giúp AI OmniVoice Học Đúng Ngữ Điệu)
+                    </label>
+                    <input
+                      type="text"
+                      value={cloneRefText}
+                      onChange={(e) => setCloneRefText(e.target.value)}
+                      placeholder="Nhập chính xác câu bạn đọc trong bản ghi hoặc file mẫu..."
+                      style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 12.5, boxSizing: 'border-box' }}
+                    />
                   </div>
 
                   <input

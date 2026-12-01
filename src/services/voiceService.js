@@ -213,6 +213,7 @@ export async function checkVoiceboxHealth() {
           latencyMs,
           engine: data.engine || 'Topdoo Neural Voice Engine',
           activeProfiles: data.profiles_count || getVoiceProfiles().length,
+          omnivoiceReady: Boolean(data.omnivoice_ready),
           version: data.version || '2.0.0'
         };
       }
@@ -227,19 +228,173 @@ export async function checkVoiceboxHealth() {
 }
 
 /**
- * Sinh giọng nói từ văn bản (Text to Speech)
- * Gọi Topdoo Neural Voice Engine (/api/voice/synthesize) trả về audio MP3 thật
+ * Phát Audio Blob và trả về kết quả chuẩn hóa cho Studio UI
  */
-export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', speed = 1.0, pitch = 1.0 }) {
+async function buildPlayedAudioResult({ audioBlob, contentType, headers, selectedProfile, text, speed, startTime, routedVia }) {
+  const audioUrl = URL.createObjectURL(audioBlob);
+  const headerVoice = headers.get('X-Topdoo-Voice-Used') || '';
+  const headerEngine = headers.get('X-Topdoo-Engine') || selectedProfile.engine;
+  const format = contentType.includes('wav') ? 'wav' : 'mp3';
+
+  let audioElement = null;
+  if (typeof window !== 'undefined') {
+    audioElement = new Audio(audioUrl);
+    window.__topdooCurrentAudio = audioElement;
+    await audioElement.play().catch(() => {});
+  }
+
+  return {
+    success: true,
+    audioUrl,
+    audioElement,
+    format,
+    durationSec: Math.max(2, Math.round(text.length / (14 * (Number(speed) || 1.0)))),
+    engine: headerEngine,
+    voiceUsed: headerVoice,
+    routedVia,
+    latencyMs: Date.now() - startTime,
+    profile: selectedProfile
+  };
+}
+
+/**
+ * Tổng hợp bất đồng bộ qua OmniVoice-GGUF (tránh timeout proxy khi chạy CPU)
+ */
+async function synthesizeViaOmniVoiceAsync({ text, selectedProfile, speed, pitch, onProgress, startTime }) {
+  const controller = new AbortController();
+  if (typeof window !== 'undefined') {
+    window.__topdooSynthesizeAbort = controller;
+  }
+
+  const startRes = await fetch('/api/voice/synthesize-async', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      profileId: selectedProfile.id,
+      speed: Number(speed) || 1.0,
+      pitch: Number(pitch) || 1.0,
+      gender: selectedProfile.gender,
+      acousticProfile: selectedProfile.isCloned ? selectedProfile : undefined,
+      useOmniVoice: true
+    }),
+    signal: controller.signal
+  });
+
+  if (!startRes.ok) {
+    const errData = await startRes.json().catch(() => ({}));
+    throw new Error(errData?.detail || `HTTP ${startRes.status}`);
+  }
+
+  const { jobId } = await startRes.json();
+  if (typeof window !== 'undefined') {
+    window.__topdooActiveJobId = jobId;
+  }
+  onProgress?.({ progress: 4, detail: 'Đã đưa vào hàng đợi OmniVoice Neural...', status: 'queued' });
+
+  const deadline = Date.now() + 360000;
+  while (Date.now() < deadline) {
+    if (controller.signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, 1200);
+      controller.signal.addEventListener('abort', () => {
+        clearTimeout(t);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    });
+
+    const jobRes = await fetch(`/api/voice/jobs/${encodeURIComponent(jobId)}`, {
+      signal: controller.signal
+    });
+    if (!jobRes.ok) {
+      throw new Error(`Không thể đọc trạng thái tác vụ (${jobRes.status})`);
+    }
+    const job = await jobRes.json();
+    onProgress?.({
+      progress: Number(job.progress) || 0,
+      detail: job.detail || 'Đang tổng hợp OmniVoice Neural...',
+      status: job.status
+    });
+
+    if (job.status === 'done') {
+      const audioRes = await fetch(`/api/voice/jobs/${encodeURIComponent(jobId)}/audio`, {
+        signal: controller.signal
+      });
+      if (!audioRes.ok) {
+        throw new Error(`Lỗi tải file âm thanh (${audioRes.status})`);
+      }
+      if (typeof window !== 'undefined') {
+        if (window.__topdooActiveJobId === jobId) window.__topdooActiveJobId = null;
+        if (window.__topdooSynthesizeAbort === controller) window.__topdooSynthesizeAbort = null;
+      }
+      const audioBlob = await audioRes.blob();
+      return buildPlayedAudioResult({
+        audioBlob,
+        contentType: audioRes.headers.get('content-type') || 'audio/mpeg',
+        headers: audioRes.headers,
+        selectedProfile,
+        text,
+        speed,
+        startTime,
+        routedVia: 'OmniVoice GGUF Neural Studio'
+      });
+    }
+
+    if (job.status === 'error') {
+      throw new Error(job.error || 'OmniVoice synthesis failed');
+    }
+    if (job.status === 'cancelled') {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+  }
+
+  throw new Error('Quá thời gian xử lý OmniVoice CPU.');
+}
+
+/**
+ * Sinh giọng nói từ văn bản (Text to Speech)
+ * - Giọng Clone có RVQ hoặc chế độ OmniVoice HD -> /api/voice/synthesize-async
+ * - Giọng Preset nhanh -> /api/voice/synthesize (< 1s)
+ */
+export async function synthesizeSpeech({
+  text,
+  profileId = 'kokoro-vi-huyen',
+  speed = 1.0,
+  pitch = 1.0,
+  useOmniVoice = false,
+  onProgress = null
+}) {
   const profiles = getVoiceProfiles();
   const selectedProfile = profiles.find(p => p.id === profileId) || profiles[0];
   const startTime = Date.now();
+  const shouldUseOmniVoice = Boolean(useOmniVoice || selectedProfile?.hasOmniVoice);
 
   stopAllSpeech();
 
-  // 1. Gọi Topdoo Neural Voice & Cloning Gateway (/api/voice/synthesize)
   let wasAbortedByUser = false;
+  let serverErrorDetail = '';
   try {
+    if (shouldUseOmniVoice) {
+      try {
+        return await synthesizeViaOmniVoiceAsync({
+          text,
+          selectedProfile,
+          speed,
+          pitch,
+          onProgress,
+          startTime
+        });
+      } catch (omniErr) {
+        if (omniErr?.name === 'AbortError' || omniErr === 'user_cancelled') {
+          throw omniErr;
+        }
+        // Fallback sang Fast Neural nếu OmniVoice chưa sẵn sàng trên server
+        console.warn('OmniVoice fallback sang Fast Neural:', omniErr?.message || omniErr);
+      }
+    }
+
     const controller = new AbortController();
     if (typeof window !== 'undefined') {
       window.__topdooSynthesizeAbort = controller;
@@ -270,38 +425,28 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
       const contentType = response.headers.get('content-type') || '';
       if (contentType.includes('audio')) {
         const audioBlob = await response.blob();
-        const audioUrl = URL.createObjectURL(audioBlob);
-        const headerVoice = response.headers.get('X-Topdoo-Voice-Used') || '';
-        const headerEngine = response.headers.get('X-Topdoo-Engine') || selectedProfile.engine;
-        const format = contentType.includes('wav') ? 'wav' : 'mp3';
-
-        let audioElement = null;
-        if (typeof window !== 'undefined') {
-          audioElement = new Audio(audioUrl);
-          window.__topdooCurrentAudio = audioElement;
-          await audioElement.play().catch(() => {});
-        }
-
-        return {
-          success: true,
-          audioUrl,
-          audioElement,
-          format,
-          durationSec: Math.max(2, Math.round(text.length / (14 * (Number(speed) || 1.0)))),
-          engine: headerEngine,
-          voiceUsed: headerVoice,
-          routedVia: 'Topdoo Neural Voice Engine (Studio HD)',
-          latencyMs: Date.now() - startTime,
-          profile: selectedProfile
-        };
+        return buildPlayedAudioResult({
+          audioBlob,
+          contentType,
+          headers: response.headers,
+          selectedProfile,
+          text,
+          speed,
+          startTime,
+          routedVia: 'Topdoo Neural Voice Engine (Fast Studio)'
+        });
       }
+    } else {
+      const errData = await response.json().catch(() => ({}));
+      serverErrorDetail = errData?.detail || '';
     }
   } catch (err) {
     if (err?.name === 'AbortError' || err === 'user_cancelled') {
       wasAbortedByUser = (typeof window !== 'undefined' && window.__topdooUserAbortedSynth === true);
       if (typeof window !== 'undefined') window.__topdooUserAbortedSynth = false;
     }
-    console.warn('Topdoo Neural Voice server fallback:', err?.message || err);
+    serverErrorDetail = serverErrorDetail || err?.message || '';
+    console.warn('Topdoo Neural Voice server fallback:', serverErrorDetail);
   }
 
   if (wasAbortedByUser) {
@@ -314,15 +459,21 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
 
   return {
     success: false,
-    error: 'Máy chủ giọng nói Topdoo AI đang bận hoặc kết nối bị gián đoạn. Vui lòng thử bấm Phát lại.'
+    error: serverErrorDetail || 'Máy chủ giọng nói Topdoo AI đang bận hoặc kết nối bị gián đoạn. Vui lòng thử bấm Phát lại.'
   };
 }
 
 /**
- * Nhân bản giọng mới (Zero-shot Acoustic Voice Cloning)
- * Bắt buộc gửi file/bản ghi âm mẫu lên /api/voice/clone để trích xuất F0 & phổ âm (LTAS).
+ * Nhân bản giọng mới (Zero-shot Neural Voice Cloning + Acoustic DNA)
+ * Gửi file/bản ghi âm mẫu + văn bản tham chiếu lên /api/voice/clone để mã hóa RVQ & F0.
  */
-export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, description, gender = 'auto' }) {
+export async function cloneVoiceProfile({
+  voiceName,
+  sampleAudioBlobOrFile,
+  description,
+  gender = 'auto',
+  refText = ''
+}) {
   const startTime = Date.now();
 
   if (!sampleAudioBlobOrFile) {
@@ -338,11 +489,12 @@ export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, desc
   formData.append('name', (voiceName || '').trim() || 'Giọng nhân bản mới');
   formData.append('gender', gender || 'auto');
   formData.append('description', (description || '').trim());
+  formData.append('refText', (refText || '').trim());
 
   let serverProfile = null;
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
 
     const res = await fetch('/api/voice/clone', {
       method: 'POST',
@@ -391,6 +543,13 @@ export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, desc
  */
 export function stopAllSpeech(isUserAction = false) {
   if (typeof window !== 'undefined') {
+    if (window.__topdooActiveJobId) {
+      const activeId = window.__topdooActiveJobId;
+      window.__topdooActiveJobId = null;
+      if (isUserAction) {
+        fetch(`/api/voice/jobs/${encodeURIComponent(activeId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+    }
     if (window.__topdooSynthesizeAbort) {
       try {
         window.__topdooUserAbortedSynth = isUserAction;

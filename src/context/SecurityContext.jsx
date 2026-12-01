@@ -1231,7 +1231,14 @@ export function SecurityProvider({ children }) {
     showToast('Cấu hình Voicebox', 'Đã lưu cấu hình Voicebox Gateway thành công.', 'success');
   };
 
-  const generateVoiceSpeech = async ({ text, profileId, speed = 1.0, pitch = 1.0 }) => {
+  const generateVoiceSpeech = async ({
+    text,
+    profileId,
+    speed = 1.0,
+    pitch = 1.0,
+    useOmniVoice = false,
+    onProgress = null
+  }) => {
     const cost = 5;
     if (creditBalance < cost) {
       showToast('Hết Credit', `Bạn cần tối thiểu ${cost} credits để sinh giọng đọc Voicebox.`, 'danger');
@@ -1242,7 +1249,9 @@ export function SecurityProvider({ children }) {
       text,
       profileId: profileId || activeVoiceProfile?.id || 'kokoro-vi-huyen',
       speed,
-      pitch
+      pitch,
+      useOmniVoice,
+      onProgress
     });
 
     if (result.success) {
@@ -1265,15 +1274,15 @@ export function SecurityProvider({ children }) {
     return result;
   };
 
-  const cloneVoice = async ({ voiceName, sampleAudioBlob, description, gender = 'auto' }) => {
+  const cloneVoice = async ({ voiceName, sampleAudioBlob, description, gender = 'auto', refText = '' }) => {
     const cost = 20;
     if (creditBalance < cost) {
       showToast('Hết Credit', `Bạn cần tối thiểu ${cost} credits để nhân bản giọng mới.`, 'danger');
       return { success: false, error: 'Insufficient credits' };
     }
 
-    showToast('Topdoo Voice Cloning', 'Đang phân tích âm sắc (F0 & phổ âm LTAS) và nhân bản giọng nói...', 'info');
-    const result = await cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile: sampleAudioBlob, description, gender });
+    showToast('Topdoo OmniVoice Cloning', 'Đang mã hóa RVQ âm sắc giọng nói & trích xuất DNA...', 'info');
+    const result = await cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile: sampleAudioBlob, description, gender, refText });
     if (result.success) {
       const updated = getVoiceProfiles();
       setVoiceProfiles(updated);

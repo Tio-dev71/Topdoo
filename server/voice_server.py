@@ -67,6 +67,17 @@ PROFILES_FILE = DATA_DIR / "profiles.json"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
+OMNIVOICE_DIR = Path(os.environ.get("TOPDOO_OMNIVOICE_DIR", "/opt/omnivoice"))
+OMNIVOICE_TTS_BIN = OMNIVOICE_DIR / "omnivoice.cpp/build/omnivoice-tts"
+OMNIVOICE_CODEC_BIN = OMNIVOICE_DIR / "omnivoice.cpp/build/omnivoice-codec"
+OMNIVOICE_BASE_MODEL = OMNIVOICE_DIR / "models/omnivoice-base-Q4_K_M.gguf"
+OMNIVOICE_CODEC_MODEL = OMNIVOICE_DIR / "models/omnivoice-tokenizer-Q4_K_M.gguf"
+
+_OMNIVOICE_LOCK = asyncio.Lock()
+_SYNTH_JOBS: Dict[str, Dict[str, Any]] = {}
+_OMNIVOICE_STEP_RE = re.compile(r"\[MaskGIT-Step\]\s+(\d+)/(\d+)")
+_OMNIVOICE_CHUNK_RE = re.compile(r"\[TTS-(?:Long|Stream)\]\s+Chunk\s+(\d+)/(\d+)")
+
 _PIPER_MODELS: Dict[str, Any] = {}
 _EDGE_VI_COOLDOWN_UNTIL: float = 0.0
 # Calibrated native Vietnamese speakers inside vi_VN-vivos-x_low.onnx
@@ -121,6 +132,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 1.05,
         "rate_scale": 1.02,
         "eq_chain": "highpass=f=90,treble=g=2.5:f=3200",
+        "omni_instruct": "female, young adult, high pitch",
         "engine": "Topdoo Neural Core (HoaiMy Soprano)",
     },
     "kokoro-vi-minh": {
@@ -132,6 +144,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 0.83,
         "rate_scale": 0.98,
         "eq_chain": "highpass=f=60,bass=g=3.5:f=135,equalizer=f=2400:t=q:w=1.2:g=2.0",
+        "omni_instruct": "male, middle-aged, low pitch",
         "engine": "Topdoo Neural Core (NamMinh Baritone)",
     },
     "qwen-narrator": {
@@ -143,6 +156,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 0.71,
         "rate_scale": 0.89,
         "eq_chain": "highpass=f=50,bass=g=6.0:f=100,equalizer=f=340:t=q:w=1.0:g=-2.0,treble=g=-2.5:f=4000",
+        "omni_instruct": "male, middle-aged, very low pitch",
         "engine": "Topdoo Studio Master (Deep Cinema)",
     },
     "chatter-podcaster": {
@@ -154,6 +168,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 0.87,
         "rate_scale": 0.95,
         "eq_chain": "highpass=f=75,equalizer=f=190:t=q:w=1.0:g=4.0,treble=g=-2.5:f=4800",
+        "omni_instruct": "female, young adult, moderate pitch",
         "engine": "Topdoo Natural Dialogue (Mezzo Warm)",
     },
     "topdoo-vi-giabao": {
@@ -165,6 +180,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 0.94,
         "rate_scale": 1.06,
         "eq_chain": "highpass=f=70,bass=g=2.0:f=150,equalizer=f=2200:t=q:w=1.2:g=1.8",
+        "omni_instruct": "male, young adult, moderate pitch",
         "engine": "Topdoo Neural Core (Youthful Tenor)",
     },
     "kokoro-en-sarah": {
@@ -176,6 +192,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "pitch_scale": 1.00,
         "rate_scale": 1.00,
         "eq_chain": "highpass=f=80,equalizer=f=2800:t=q:w=1.2:g=1.5",
+        "omni_instruct": "female, young adult, moderate pitch, american accent",
         "engine": "Topdoo Neural Core (US Native)",
     },
 }
@@ -193,6 +210,8 @@ class SynthesizeRequest(BaseModel):
     pitch: float = 1.0
     gender: Optional[str] = None
     acousticProfile: Optional[Dict[str, Any]] = None
+    useOmniVoice: Optional[bool] = None
+    steps: int = 12
 
 
 app = FastAPI(title="Topdoo Neural Voice & Cloner Engine", version="2.0.0")
@@ -490,13 +509,283 @@ async def generate_edge_tts_audio(text: str, voice_name: str, rate_percent: int,
         raise RuntimeError("Empty audio received from Edge Neural TTS")
 
 
+def omnivoice_is_ready() -> bool:
+    """Return True when OmniVoice C++ binaries and GGUF weights are present on disk."""
+    return (
+        OMNIVOICE_TTS_BIN.exists()
+        and OMNIVOICE_CODEC_BIN.exists()
+        and OMNIVOICE_BASE_MODEL.exists()
+        and OMNIVOICE_CODEC_MODEL.exists()
+    )
+
+
+def encode_rvq_for_wav(wav_path: Path, timeout: int = 45) -> bool:
+    """Pre-encode a 24kHz mono WAV sample into discrete RVQ codes for zero-shot OmniVoice cloning."""
+    if not (OMNIVOICE_CODEC_BIN.exists() and OMNIVOICE_CODEC_MODEL.exists() and wav_path.exists()):
+        return False
+    rvq_path = wav_path.with_suffix(".rvq")
+    cmd = [
+        str(OMNIVOICE_CODEC_BIN),
+        "--model",
+        str(OMNIVOICE_CODEC_MODEL),
+        "-i",
+        str(wav_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        if proc.returncode != 0:
+            logger.warning(
+                "omnivoice-codec failed (%s): %s",
+                proc.returncode,
+                proc.stderr.decode("utf-8", errors="ignore")[-400:],
+            )
+            return False
+        return rvq_path.exists() and rvq_path.stat().st_size > 16
+    except Exception as exc:
+        logger.warning("omnivoice-codec error: %s", exc)
+        return False
+
+
+def _prune_old_jobs() -> None:
+    """Evict completed/errored jobs older than 10 minutes to bound memory."""
+    if len(_SYNTH_JOBS) <= 30:
+        return
+    cutoff = time.time() - 600.0
+    stale_ids = [
+        jid
+        for jid, job in _SYNTH_JOBS.items()
+        if job.get("created_at", 0.0) < cutoff and job.get("status") in {"done", "error", "cancelled"}
+    ]
+    for jid in stale_ids:
+        _SYNTH_JOBS.pop(jid, None)
+
+
+def _update_job_progress_from_stderr(
+    job: Dict[str, Any], line: str, chunk_idx: int, total_chunks: int
+) -> Tuple[int, int]:
+    """Parse omnivoice-tts stderr log lines and update MaskGIT step progress."""
+    chunk_match = _OMNIVOICE_CHUNK_RE.search(line)
+    if chunk_match:
+        chunk_idx = max(1, int(chunk_match.group(1)))
+        total_chunks = max(chunk_idx, int(chunk_match.group(2)))
+        job["detail"] = f"Đang xử lý đoạn {chunk_idx}/{total_chunks}..."
+
+    step_match = _OMNIVOICE_STEP_RE.search(line)
+    if step_match:
+        step = int(step_match.group(1))
+        total_steps = max(1, int(step_match.group(2)))
+        base_frac = (chunk_idx - 1) / max(1, total_chunks)
+        step_frac = (step / total_steps) / max(1, total_chunks)
+        pct = int(round(10 + 80 * min(1.0, base_frac + step_frac)))
+        job["step"] = step
+        job["total_steps"] = total_steps
+        job["progress"] = max(job.get("progress", 10), min(90, pct))
+        chunk_prefix = f"Đoạn {chunk_idx}/{total_chunks} • " if total_chunks > 1 else ""
+        job["detail"] = f"OmniVoice Neural đang giải mã ({chunk_prefix}bước {step}/{total_steps})..."
+
+    if "[TTS] Decode:" in line:
+        job["progress"] = max(job.get("progress", 90), 92)
+        job["detail"] = "Đang tái tạo sóng âm 24kHz chuẩn phòng thu..."
+    return chunk_idx, total_chunks
+
+
+async def _run_omnivoice_job(job_id: str, req: SynthesizeRequest) -> None:
+    """Execute OmniVoice C++ synthesis sequentially behind _OMNIVOICE_LOCK and populate MP3 bytes."""
+    job = _SYNTH_JOBS.get(job_id)
+    if not job:
+        return
+
+    req_start = time.time()
+    try:
+        async with _OMNIVOICE_LOCK:
+            if job.get("cancelled"):
+                job["status"] = "cancelled"
+                return
+
+            if not omnivoice_is_ready():
+                raise RuntimeError("OmniVoice GGUF engine chưa sẵn sàng trên máy chủ.")
+
+            text = sanitize_text_for_tts(req.text)
+            is_vi = has_vietnamese_text(text)
+            preset = PRESET_VOICES.get(req.profileId)
+            saved_profiles = load_saved_profiles()
+            cloned = saved_profiles.get(req.profileId) or (
+                req.acousticProfile if req.profileId.startswith("cloned-") else None
+            )
+
+            job["status"] = "running"
+            job["progress"] = 5
+            job["detail"] = "Đang nạp trọng số OmniVoice GGUF..."
+
+            steps = int(np.clip(req.steps, 8, 32))
+            lang_label = "Vietnamese" if is_vi else (
+                "English" if (preset and preset.get("language") == "en-US") else "Vietnamese"
+            )
+            if not is_vi and not preset:
+                lang_label = "English"
+
+            cmd = [
+                str(OMNIVOICE_TTS_BIN),
+                "--model",
+                str(OMNIVOICE_BASE_MODEL),
+                "--codec",
+                str(OMNIVOICE_CODEC_MODEL),
+                "--lang",
+                lang_label,
+                "--steps",
+                str(steps),
+                "--chunk-duration",
+                "15",
+                "--chunk-threshold",
+                "25",
+            ]
+
+            if cloned:
+                rvq_path = SAMPLES_DIR / f"{req.profileId}.rvq"
+                wav_path = SAMPLES_DIR / f"{req.profileId}.wav"
+                txt_path = SAMPLES_DIR / f"{req.profileId}.txt"
+                if not rvq_path.exists() and wav_path.exists():
+                    job["detail"] = "Đang trích xuất mã RVQ cho giọng nhân bản..."
+                    await asyncio.to_thread(encode_rvq_for_wav, wav_path)
+                if not txt_path.exists():
+                    fallback_ref = (
+                        (cloned.get("refText") or "").strip()
+                        or "Xin chào, tôi đang thử nghiệm giọng nói trên hệ thống Topdoo Studio."
+                    )
+                    txt_path.write_text(fallback_ref, encoding="utf-8")
+
+                if rvq_path.exists():
+                    cmd.extend(["--ref-rvq", str(rvq_path), "--ref-text", str(txt_path)])
+                elif wav_path.exists():
+                    cmd.extend(["--ref-wav", str(wav_path), "--ref-text", str(txt_path)])
+                else:
+                    raise RuntimeError("Không tìm thấy mẫu âm thanh gốc (.wav/.rvq) của giọng nhân bản.")
+
+                voice_used = f"omnivoice-clone-{req.profileId}"
+                engine_label = "Topdoo OmniVoice Neural Cloner"
+            elif preset:
+                instruct = preset.get("omni_instruct") or (
+                    "male, middle-aged, moderate pitch"
+                    if preset.get("gender") == "Nam"
+                    else "female, young adult, moderate pitch"
+                )
+                cmd.extend(["--instruct", instruct])
+                voice_used = f"omnivoice-instruct-{req.profileId}"
+                engine_label = f"OmniVoice Neural HD ({preset['name']})"
+            else:
+                fallback_instruct = (
+                    "male, middle-aged, moderate pitch"
+                    if (req.gender or "Nữ") == "Nam"
+                    else "female, young adult, moderate pitch"
+                )
+                cmd.extend(["--instruct", fallback_instruct])
+                voice_used = f"omnivoice-{req.profileId}"
+                engine_label = "Topdoo OmniVoice Neural HD"
+
+            with tempfile.TemporaryDirectory(prefix="topdoo_omni_") as tmp_dir:
+                out_wav = Path(tmp_dir) / "omni.wav"
+                out_mp3 = Path(tmp_dir) / "omni.mp3"
+                cmd.extend(["-o", str(out_wav)])
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                job["proc"] = proc
+
+                if proc.stdin:
+                    proc.stdin.write(text.encode("utf-8"))
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+
+                chunk_idx = 1
+                total_chunks = 1
+                tail_logs: List[str] = []
+
+                while proc.stderr:
+                    if job.get("cancelled"):
+                        proc.terminate()
+                        await proc.wait()
+                        job["status"] = "cancelled"
+                        return
+                    try:
+                        raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        if proc.returncode is not None:
+                            break
+                        continue
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if line:
+                        tail_logs.append(line)
+                        if len(tail_logs) > 25:
+                            tail_logs.pop(0)
+                        chunk_idx, total_chunks = _update_job_progress_from_stderr(
+                            job, line, chunk_idx, total_chunks
+                        )
+
+                rc = await proc.wait()
+                job["proc"] = None
+                if job.get("cancelled"):
+                    job["status"] = "cancelled"
+                    return
+                if rc != 0 or not (out_wav.exists() and out_wav.stat().st_size > 200):
+                    err_tail = " | ".join(tail_logs[-5:]) or f"exit code {rc}"
+                    raise RuntimeError(f"OmniVoice lỗi thực thi: {err_tail}")
+
+                job["progress"] = 95
+                job["detail"] = "Đang chuẩn hóa âm lượng và xuất MP3..."
+
+                filters: List[str] = ["highpass=f=55"]
+                user_speed = float(np.clip(req.speed, 0.5, 2.0))
+                user_pitch = float(np.clip(req.pitch, 0.5, 1.5))
+                if abs(user_speed - 1.0) > 0.02:
+                    filters.append(f"atempo={user_speed:.3f}")
+                if abs(user_pitch - 1.0) > 0.02:
+                    filters.append(f"rubberband=pitch={user_pitch:.3f}:tempo=1.000:formant=preserved:pitchq=quality")
+                filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+
+                await asyncio.to_thread(
+                    run_ffmpeg, ["-i", str(out_wav), "-af", ",".join(filters), "-b:a", "128k", str(out_mp3)]
+                )
+                audio_bytes = out_mp3.read_bytes()
+
+                job["audio_bytes"] = audio_bytes
+                job["voice_used"] = voice_used
+                job["engine"] = engine_label
+                job["pitch_applied"] = f"{user_pitch:.3f}"
+                job["elapsed_ms"] = int((time.time() - req_start) * 1000)
+                job["progress"] = 100
+                job["detail"] = "Hoàn tất!"
+                job["status"] = "done"
+                logger.info(
+                    "OmniVoice job=%s profile=%s voice=%s steps=%d bytes=%d ms=%d",
+                    job_id, req.profileId, voice_used, steps, len(audio_bytes), job["elapsed_ms"],
+                )
+    except Exception as exc:
+        logger.exception("OmniVoice job=%s failed", job_id)
+        job["proc"] = None
+        if job.get("cancelled"):
+            job["status"] = "cancelled"
+        else:
+            job["status"] = "error"
+            job["error"] = str(exc)
+            job["detail"] = str(exc)
+    finally:
+        _prune_old_jobs()
+
+
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     profiles = load_saved_profiles()
     return {
         "status": "healthy",
-        "engine": "Topdoo Neural Voice Engine + Zero-Shot Acoustic Cloner",
-        "version": "2.0.0",
+        "engine": "Topdoo Neural Voice Engine + OmniVoice Zero-Shot Cloner",
+        "version": "2.1.0",
+        "omnivoice_ready": omnivoice_is_ready(),
         "presets_count": len(PRESET_VOICES),
         "cloned_profiles_count": len(profiles),
         "profiles_count": len(PRESET_VOICES) + len(profiles),
@@ -514,9 +803,10 @@ async def delete_profile(profile_id: str) -> Dict[str, Any]:
     removed = profiles.pop(profile_id, None)
     if removed:
         save_profiles(profiles)
-    wav_path = SAMPLES_DIR / f"{profile_id}.wav"
-    if wav_path.exists():
-        wav_path.unlink(missing_ok=True)
+    for ext in (".wav", ".rvq", ".txt"):
+        p = SAMPLES_DIR / f"{profile_id}{ext}"
+        if p.exists():
+            p.unlink(missing_ok=True)
     return {"success": True, "deleted": bool(removed)}
 
 
@@ -526,6 +816,7 @@ async def clone_voice(
     name: str = Form(...),
     gender: str = Form("auto"),
     description: str = Form(""),
+    refText: str = Form(""),
 ) -> JSONResponse:
     raw_bytes = await audio.read()
     if not raw_bytes or len(raw_bytes) < 1000:
@@ -553,6 +844,20 @@ async def clone_voice(
             raise HTTPException(status_code=400, detail=f"Không thể giải mã file âm thanh ({exc}). Hãy thử file MP3, WAV hoặc ghi âm lại.")
 
     clean_name = (name or "Giọng nhân bản").strip()
+    clean_ref_text = (refText or "").strip() or (
+        "Xin chào, tôi đang thử nghiệm nhân bản giọng nói trên hệ thống Topdoo Voice Studio."
+    )
+    ref_txt_path = SAMPLES_DIR / f"{profile_id}.txt"
+    ref_txt_path.write_text(clean_ref_text, encoding="utf-8")
+
+    has_omnivoice = False
+    if omnivoice_is_ready():
+        has_omnivoice = await asyncio.to_thread(encode_rvq_for_wav, clean_wav)
+
+    tags = ["Custom Cloned", f"{round(dna['f0Hz'])}Hz DNA"]
+    if has_omnivoice:
+        tags.insert(0, "OmniVoice Zero-Shot")
+
     profile_obj = {
         "id": profile_id,
         "name": clean_name,
@@ -560,10 +865,12 @@ async def clone_voice(
         "detectedGender": dna["detectedGender"],
         "language": "vi-VN",
         "description": (description or "").strip() or f"Giọng nhân bản từ mẫu âm thanh ({dna['durationSec']}s • {dna['f0Hz']}Hz)",
-        "engine": "Topdoo Zero-Shot Voice Cloner",
-        "tags": ["Custom Cloned", f"{round(dna['f0Hz'])}Hz DNA"],
-        "sampleRate": "44.1kHz",
+        "engine": "Topdoo OmniVoice Neural Cloner" if has_omnivoice else "Topdoo Zero-Shot Voice Cloner",
+        "tags": tags,
+        "sampleRate": "24kHz" if has_omnivoice else "44.1kHz",
         "isCloned": True,
+        "hasOmniVoice": has_omnivoice,
+        "refText": clean_ref_text,
         "tone": dna["tone"],
         "f0Hz": dna["f0Hz"],
         "pitchMultiplier": dna["pitchMultiplier"],
@@ -585,8 +892,8 @@ async def clone_voice(
     save_profiles(profiles)
 
     logger.info(
-        "Cloned profile %s (%s): gender=%s f0=%.1fHz pitch_scale=%.3f duration=%.2fs",
-        profile_id, clean_name, dna["gender"], dna["f0Hz"], dna["pitchMultiplier"], dna["durationSec"]
+        "Cloned profile %s (%s): gender=%s f0=%.1fHz omnivoice=%s duration=%.2fs",
+        profile_id, clean_name, dna["gender"], dna["f0Hz"], has_omnivoice, dna["durationSec"]
     )
     return JSONResponse({"success": True, "profile": profile_obj})
 
@@ -710,6 +1017,97 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+@app.post("/synthesize-async")
+async def start_synthesize_async(req: SynthesizeRequest) -> JSONResponse:
+    """Enqueue an asynchronous OmniVoice GGUF synthesis job to avoid HTTP proxy timeouts."""
+    if not omnivoice_is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="OmniVoice Neural GGUF chưa được cài đặt hoặc thiếu model trên máy chủ.",
+        )
+    job_id = uuid.uuid4().hex[:12]
+    _SYNTH_JOBS[job_id] = {
+        "jobId": job_id,
+        "status": "queued",
+        "progress": 2,
+        "step": 0,
+        "total_steps": int(np.clip(req.steps, 8, 32)),
+        "detail": "Đang chờ hàng đợi OmniVoice CPU...",
+        "error": None,
+        "created_at": time.time(),
+        "elapsed_ms": 0,
+        "voice_used": "",
+        "engine": "Topdoo OmniVoice Neural HD",
+        "pitch_applied": "1.000",
+        "audio_bytes": None,
+        "cancelled": False,
+        "proc": None,
+    }
+    asyncio.create_task(_run_omnivoice_job(job_id, req))
+    return JSONResponse({"jobId": job_id, "status": "queued", "engine": "Topdoo OmniVoice Neural HD"})
+
+
+@app.get("/jobs/{job_id}")
+async def get_synth_job_status(job_id: str) -> JSONResponse:
+    job = _SYNTH_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình tổng hợp giọng nói.")
+    return JSONResponse(
+        {
+            "jobId": job["jobId"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "step": job["step"],
+            "totalSteps": job["total_steps"],
+            "detail": job["detail"],
+            "error": job["error"],
+            "elapsedMs": job["elapsed_ms"] or int((time.time() - job["created_at"]) * 1000),
+            "voiceUsed": job["voice_used"],
+            "engine": job["engine"],
+        }
+    )
+
+
+@app.get("/jobs/{job_id}/audio")
+async def get_synth_job_audio(job_id: str) -> Response:
+    job = _SYNTH_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình tổng hợp giọng nói.")
+    if job["status"] == "error":
+        raise HTTPException(status_code=500, detail=job.get("error") or "OmniVoice synthesis error")
+    if job["status"] != "done" or not job.get("audio_bytes"):
+        raise HTTPException(status_code=409, detail="Âm thanh chưa tổng hợp xong.")
+
+    safe_engine = str(job.get("engine") or "Topdoo OmniVoice Neural HD").encode("latin-1", "ignore").decode("latin-1")
+    return Response(
+        content=job["audio_bytes"],
+        media_type="audio/mpeg",
+        headers={
+            "X-Topdoo-Voice-Used": str(job.get("voice_used") or "omnivoice"),
+            "X-Topdoo-Pitch-Applied": str(job.get("pitch_applied") or "1.000"),
+            "X-Topdoo-Engine": safe_engine,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.delete("/jobs/{job_id}")
+async def cancel_synth_job(job_id: str) -> JSONResponse:
+    job = _SYNTH_JOBS.get(job_id)
+    if not job:
+        return JSONResponse({"success": True, "cancelled": False})
+    job["cancelled"] = True
+    proc = job.get("proc")
+    if proc and proc.returncode is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    job["status"] = "cancelled"
+    job["detail"] = "Đã hủy tổng hợp."
+    return JSONResponse({"success": True, "cancelled": True})
 
 
 if __name__ == "__main__":
