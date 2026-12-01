@@ -18,13 +18,14 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import time
 import uuid
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
 import numpy as np
@@ -35,8 +36,22 @@ from pydantic import BaseModel
 
 try:
     from piper.voice import PiperVoice  # type: ignore
+    from piper.config import SynthesisConfig  # type: ignore
 except Exception:
     PiperVoice = None
+    SynthesisConfig = None
+
+# Force IPv4 DNS resolution so aiohttp/edge-tts never stalls on blackholed IPv6 routes
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_only_getaddrinfo(*args: Any, **kwargs: Any) -> Any:
+    res = _orig_getaddrinfo(*args, **kwargs)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 or res
+
+
+socket.getaddrinfo = _ipv4_only_getaddrinfo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("topdoo-voice")
@@ -52,7 +67,22 @@ PROFILES_FILE = DATA_DIR / "profiles.json"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
-_PIPER_VOICE_CACHE: Optional[Any] = None
+_PIPER_MODELS: Dict[str, Any] = {}
+# Calibrated native Vietnamese speakers inside vi_VN-vivos-x_low.onnx
+VIVOS_SPEAKER_BANK: List[Tuple[int, str, float]] = [
+    (57, "Nam", 106.7),
+    (29, "Nam", 124.0),
+    (50, "Nam", 134.5),
+    (6, "Nữ", 186.0),
+    (18, "Nữ", 235.3),
+]
+PRESET_VIVOS_MAP: Dict[str, Tuple[str, Optional[int], float]] = {
+    "kokoro-vi-huyen": ("vais1000", None, 225.0),
+    "chatter-podcaster": ("vivos", 6, 186.0),
+    "topdoo-vi-giabao": ("vivos", 50, 134.5),
+    "kokoro-vi-minh": ("vivos", 29, 124.0),
+    "qwen-narrator": ("vivos", 57, 106.7),
+}
 
 # Calibrated reference measurements (empirically measured from Edge Neural voices at 24kHz mono)
 LTAS_BANDS_HZ = [125, 250, 500, 1000, 2000, 3200, 4800, 6500]
@@ -338,51 +368,125 @@ def build_eq_filter(eq_gains: Optional[List[float]]) -> str:
     return ",".join(parts)
 
 
-def get_piper_voice() -> Optional[Any]:
-    global _PIPER_VOICE_CACHE
-    if _PIPER_VOICE_CACHE is not None:
-        return _PIPER_VOICE_CACHE
+def get_piper_model(key: str) -> Optional[Any]:
+    if key in _PIPER_MODELS:
+        return _PIPER_MODELS[key]
     if PiperVoice is None:
         return None
-    onnx_path = MODELS_DIR / "vi_VN-vais1000-medium.onnx"
+    filename = "vi_VN-vivos-x_low.onnx" if key == "vivos" else "vi_VN-vais1000-medium.onnx"
+    onnx_path = MODELS_DIR / filename
     if not onnx_path.exists():
         return None
     try:
-        _PIPER_VOICE_CACHE = PiperVoice.load(str(onnx_path))
-        logger.info("Loaded offline Piper Vietnamese backup model from %s", onnx_path)
+        model = PiperVoice.load(str(onnx_path))
+        _PIPER_MODELS[key] = model
+        logger.info("Loaded offline Piper model %s from %s", key, onnx_path)
+        return model
     except Exception as exc:
-        logger.warning("Failed to load Piper model: %s", exc)
+        logger.warning("Failed to load Piper model %s: %s", key, exc)
         return None
-    return _PIPER_VOICE_CACHE
 
 
-def generate_piper_backup(text: str, out_wav: Path) -> bool:
-    voice = get_piper_voice()
+@app.on_event("startup")
+async def warmup_local_models() -> None:
+    get_piper_model("vivos")
+    get_piper_model("vais1000")
+
+
+def normalize_vi_for_piper(text: str) -> str:
+    # Keep punctuation clean (missing punctuation ids in vivos/vais1000 can emit warnings) & adapt brand words
+    replacements = [
+        (r"\bTopdoo\b", "Tốp đu"),
+        (r"\bVoicebox\b", "Voi bóc"),
+        (r"\bStudio\b", "Xtiu đi ô"),
+        (r"\bAI\b", "Ây Ai"),
+        (r"\bSecOps\b", "Xéc Óp"),
+    ]
+    out = text
+    for pat, rep in replacements:
+        out = re.sub(pat, rep, out, flags=re.IGNORECASE)
+    out = re.sub(r"[()\"'\[\]{}]", " ", out)
+    out = out.replace("!", ".").replace(";", ",")
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def pick_vivos_speaker_for_clone(eff_gender: str, target_f0: Optional[float]) -> Tuple[int, float]:
+    candidates = [s for s in VIVOS_SPEAKER_BANK if s[1] == eff_gender] or VIVOS_SPEAKER_BANK
+    if target_f0:
+        best = min(candidates, key=lambda s: abs(s[2] - target_f0))
+        return best[0], best[2]
+    return candidates[1][0] if len(candidates) > 1 else candidates[0][0], candidates[0][2]
+
+
+def generate_piper_backup(
+    text: str,
+    out_wav: Path,
+    profile_id: str,
+    eff_gender: str,
+    target_f0: Optional[float] = None,
+    rate_scale: float = 1.0,
+) -> Tuple[bool, str, float]:
+    """
+    Generates natural local neural Vietnamese speech using genuine Male/Female speakers
+    (vivos multi-speaker for Male & Mezzo Female, vais1000 for Soprano Female).
+    Returns (success, model_tag, pitch_adjustment_multiplier).
+    """
+    model_key = "vivos"
+    speaker_id: Optional[int] = None
+    ref_f0 = 124.0
+
+    if profile_id in PRESET_VIVOS_MAP:
+        model_key, speaker_id, ref_f0 = PRESET_VIVOS_MAP[profile_id]
+        pitch_adj = 1.0
+    elif target_f0:
+        speaker_id, ref_f0 = pick_vivos_speaker_for_clone(eff_gender, target_f0)
+        pitch_adj = float(np.clip(target_f0 / ref_f0, 0.78, 1.25))
+    elif eff_gender == "Nam":
+        speaker_id, ref_f0 = 29, 124.0
+        pitch_adj = 1.0
+    else:
+        model_key, speaker_id, ref_f0 = "vais1000", None, 225.0
+        pitch_adj = 1.0
+
+    voice = get_piper_model(model_key)
     if voice is None:
-        return False
+        # Fallback between the two local models if one isn't on disk
+        alt_key = "vais1000" if model_key == "vivos" else "vivos"
+        voice = get_piper_model(alt_key)
+        if voice is None:
+            return False, "none", 1.0
+        model_key = alt_key
+        speaker_id = None
+
+    clean_txt = normalize_vi_for_piper(text)
+    length_scale = float(np.clip(1.0 / max(0.5, rate_scale), 0.65, 1.45))
+
     try:
+        syn_cfg = (
+            SynthesisConfig(speaker_id=speaker_id, length_scale=length_scale)
+            if SynthesisConfig is not None
+            else None
+        )
         with wave.open(str(out_wav), "wb") as wf:
-            voice.synthesize_wav(text, wf)
-        return out_wav.exists() and out_wav.stat().st_size > 200
+            if syn_cfg is not None:
+                voice.synthesize_wav(clean_txt, wf, syn_config=syn_cfg)
+            else:
+                voice.synthesize_wav(clean_txt, wf)
+        ok = out_wav.exists() and out_wav.stat().st_size > 200
+        tag = f"piper-{model_key}" + (f"-spk{speaker_id}" if speaker_id is not None else "")
+        return ok, tag, pitch_adj
     except Exception as exc:
         logger.warning("Piper backup synthesis error: %s", exc)
-        return False
+        return False, "error", 1.0
 
 
 async def generate_edge_tts_audio(text: str, voice_name: str, rate_percent: int, out_path: Path) -> None:
     rate_str = f"{rate_percent:+d}%"
-    last_err: Optional[Exception] = None
-    for attempt in range(2):
-        try:
-            communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str)
-            await asyncio.wait_for(communicate.save(str(out_path)), timeout=7.5)
-            if out_path.exists() and out_path.stat().st_size > 200:
-                return
-        except Exception as exc:
-            last_err = exc
-            logger.warning("edge-tts attempt %d failed for voice=%s: %s", attempt + 1, voice_name, exc)
-            await asyncio.sleep(0.25 * (attempt + 1))
-    raise RuntimeError(f"Neural TTS connection failed after retries: {last_err}")
+    communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str)
+    await asyncio.wait_for(communicate.save(str(out_path)), timeout=4.0)
+    if not (out_path.exists() and out_path.stat().st_size > 200):
+        raise RuntimeError("Empty audio received from Edge Neural TTS")
 
 
 @app.get("/health")
@@ -533,30 +637,39 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
         raw_audio = Path(tmp_dir) / "raw.mp3"
         final_mp3 = Path(tmp_dir) / "final.mp3"
         used_piper_fallback = False
+        piper_tag = ""
 
         try:
             await generate_edge_tts_audio(text, voice_name, edge_rate_pct, raw_audio)
         except Exception as exc:
-            # Instant offline Piper backup so requests never hang or hit browser single-female fallback
             backup_wav = Path(tmp_dir) / "piper.wav"
-            if generate_piper_backup(text, backup_wav):
+            target_f0 = float(cloned.get("f0Hz")) if (cloned and cloned.get("f0Hz")) else None
+            ok, piper_tag, piper_pitch_adj = generate_piper_backup(
+                text=text,
+                out_wav=backup_wav,
+                profile_id=req.profileId,
+                eff_gender=eff_gender,
+                target_f0=target_f0,
+                rate_scale=rate_scale,
+            )
+            if ok:
                 raw_audio = backup_wav
                 used_piper_fallback = True
-                # vais1000 is female (~225Hz); shift appropriately if target character is male
-                if eff_gender == "Nam":
-                    pitch_scale = float(np.clip(pitch_scale * 0.62, 0.50, 0.80))
-                engine_label = f"{engine_label} (Local Neural)"
-                logger.info("Used local Piper backup for profile=%s gender=%s pitch_scale=%.3f", req.profileId, eff_gender, pitch_scale)
+                # Preserve native speaker gender timbre; only apply user pitch slider + clone adjustment
+                user_pitch_slider = float(np.clip(req.pitch, 0.5, 1.5))
+                pitch_scale = float(np.clip(piper_pitch_adj * user_pitch_slider, 0.68, 1.40))
+                engine_label = f"{engine_label} • Local Neural"
+                logger.info("Used local %s for profile=%s gender=%s pitch_scale=%.3f", piper_tag, req.profileId, eff_gender, pitch_scale)
             else:
                 logger.exception("Synthesis failed with no backup")
                 raise HTTPException(status_code=502, detail=str(exc))
 
         filters: List[str] = []
+        if used_piper_fallback and "vivos" in piper_tag:
+            filters.append("aresample=24000,highpass=f=70,lowpass=f=7000,afftdn=nf=-22")
         if abs(pitch_scale - 1.0) > 0.015:
-            clamped_p = float(np.clip(pitch_scale, 0.50, 1.65))
+            clamped_p = float(np.clip(pitch_scale, 0.55, 1.65))
             filters.append(f"rubberband=pitch={clamped_p:.3f}:tempo=1.000:formant=preserved:pitchq=quality")
-        if used_piper_fallback and abs(rate_scale - 1.0) > 0.02:
-            filters.append(f"atempo={float(np.clip(rate_scale, 0.5, 2.0)):.3f}")
         if eq_chain:
             filters.append(eq_chain)
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
@@ -576,14 +689,14 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
     elapsed_ms = int((time.time() - req_start) * 1000)
     logger.info(
         "Synthesized profile=%s gender=%s voice=%s pitch=%.3f piper=%s len=%d bytes=%d ms=%d",
-        req.profileId, eff_gender, voice_name, pitch_scale, used_piper_fallback, len(text), len(audio_bytes), elapsed_ms
+        req.profileId, eff_gender, piper_tag or voice_name, pitch_scale, used_piper_fallback, len(text), len(audio_bytes), elapsed_ms
     )
 
     return Response(
         content=audio_bytes,
         media_type="audio/mpeg",
         headers={
-            "X-Topdoo-Voice-Used": "piper-vi-vais1000" if used_piper_fallback else voice_name,
+            "X-Topdoo-Voice-Used": piper_tag if used_piper_fallback else voice_name,
             "X-Topdoo-Pitch-Applied": f"{pitch_scale:.3f}",
             "X-Topdoo-Engine": engine_label,
             "Cache-Control": "no-store",
