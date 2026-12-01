@@ -68,6 +68,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
 _PIPER_MODELS: Dict[str, Any] = {}
+_EDGE_VI_COOLDOWN_UNTIL: float = 0.0
 # Calibrated native Vietnamese speakers inside vi_VN-vivos-x_low.onnx
 VIVOS_SPEAKER_BANK: List[Tuple[int, str, float]] = [
     (57, "Nam", 106.7),
@@ -640,8 +641,14 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
         piper_tag = ""
 
         try:
+            global _EDGE_VI_COOLDOWN_UNTIL
+            if voice_name.startswith("vi-VN-") and time.time() < _EDGE_VI_COOLDOWN_UNTIL:
+                raise RuntimeError("Edge VI cooldown active, routing directly to local neural engine")
             await generate_edge_tts_audio(text, voice_name, edge_rate_pct, raw_audio)
         except Exception as exc:
+            if voice_name.startswith("vi-VN-") and "cooldown" not in str(exc):
+                _EDGE_VI_COOLDOWN_UNTIL = time.time() + 120.0
+                logger.info("Activated 120s local-first neural routing for vi-VN after Edge timeout/error")
             backup_wav = Path(tmp_dir) / "piper.wav"
             target_f0 = float(cloned.get("f0Hz")) if (cloned and cloned.get("f0Hz")) else None
             ok, piper_tag, piper_pitch_adj = generate_piper_backup(
@@ -658,7 +665,7 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
                 # Preserve native speaker gender timbre; only apply user pitch slider + clone adjustment
                 user_pitch_slider = float(np.clip(req.pitch, 0.5, 1.5))
                 pitch_scale = float(np.clip(piper_pitch_adj * user_pitch_slider, 0.68, 1.40))
-                engine_label = f"{engine_label} • Local Neural"
+                engine_label = f"{engine_label} (Local Neural)"
                 logger.info("Used local %s for profile=%s gender=%s pitch_scale=%.3f", piper_tag, req.profileId, eff_gender, pitch_scale)
             else:
                 logger.exception("Synthesis failed with no backup")
@@ -692,13 +699,14 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
         req.profileId, eff_gender, piper_tag or voice_name, pitch_scale, used_piper_fallback, len(text), len(audio_bytes), elapsed_ms
     )
 
+    safe_engine_header = str(engine_label).encode("latin-1", "ignore").decode("latin-1") or "Topdoo Neural Core"
     return Response(
         content=audio_bytes,
         media_type="audio/mpeg",
         headers={
             "X-Topdoo-Voice-Used": piper_tag if used_piper_fallback else voice_name,
             "X-Topdoo-Pitch-Applied": f"{pitch_scale:.3f}",
-            "X-Topdoo-Engine": engine_label,
+            "X-Topdoo-Engine": safe_engine_header,
             "Cache-Control": "no-store",
         },
     )
