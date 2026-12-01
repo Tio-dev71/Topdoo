@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   ArrowRight,
   ChevronRight,
@@ -42,7 +42,9 @@ import {
   RefreshCw,
   Sliders,
   UploadCloud,
-  Terminal
+  Terminal,
+  Trash2,
+  Square
 } from 'lucide-react';
 import { useSecurity } from '../../context/SecurityContext';
 import { MarketingHeader } from '../../components/layout/MarketingHeader';
@@ -68,6 +70,7 @@ export function TopdooStudioView() {
     refreshVoiceboxHealth,
     generateVoiceSpeech,
     cloneVoice,
+    deleteVoice,
     stopVoiceSpeech
   } = useSecurity();
 
@@ -95,13 +98,115 @@ export function TopdooStudioView() {
 
   // Clone Voice State
   const [cloneName, setCloneName] = useState('');
-  const [cloneGender, setCloneGender] = useState('Nữ');
+  const [cloneGender, setCloneGender] = useState('auto');
   const [cloneDesc, setCloneDesc] = useState('');
   const [cloneFileName, setCloneFileName] = useState('');
   const [cloneAudioFile, setCloneAudioFile] = useState(null);
+  const [samplePreviewUrl, setSamplePreviewUrl] = useState('');
   const cloneFileInputRef = useRef(null);
   const [isCloningVoice, setIsCloningVoice] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recordingSecondsRef = useRef(0);
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const recordedChunksRef = useRef([]);
+  const recordTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const setSampleAudioWithPreview = (blobOrFile, displayName) => {
+    if (samplePreviewUrl) {
+      try { URL.revokeObjectURL(samplePreviewUrl); } catch (_) {}
+    }
+    const preview = URL.createObjectURL(blobOrFile);
+    setCloneAudioFile(blobOrFile);
+    setCloneFileName(displayName);
+    setSamplePreviewUrl(preview);
+  };
+
+  const clearCloneAudio = () => {
+    if (samplePreviewUrl) {
+      try { URL.revokeObjectURL(samplePreviewUrl); } catch (_) {}
+    }
+    setCloneAudioFile(null);
+    setCloneFileName('');
+    setSamplePreviewUrl('');
+    if (cloneFileInputRef.current) cloneFileInputRef.current.value = '';
+  };
+
+  const handleStopRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try { mediaRecorderRef.current.stop(); } catch (_) {}
+    }
+    setIsRecording(false);
+  };
+
+  const handleStartRecording = async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      showToast('Không hỗ trợ Micro', 'Trình duyệt hoặc kết nối không hỗ trợ ghi âm trực tiếp. Hãy tải file âm thanh lên.', 'warning');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordedChunksRef.current = [];
+      const mimeType = typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        const dur = Math.max(1, recordingSecondsRef.current);
+        if (blob.size > 1000) {
+          const file = new File([blob], `mic_recording_${Date.now()}.webm`, { type: blob.type });
+          setSampleAudioWithPreview(file, `Bản ghi âm trực tiếp (${dur}s)`);
+          showToast('Đã ghi âm xong', 'Hãy nghe lại bản ghi và bấm Bắt Đầu Nhân Bản Giọng Nói.', 'success');
+        } else {
+          showToast('Ghi âm quá ngắn', 'Vui lòng nói rõ ràng từ 3 đến 10 giây.', 'warning');
+        }
+      };
+
+      recorder.start(250);
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      recordingSecondsRef.current = 0;
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => {
+          const next = prev + 1;
+          recordingSecondsRef.current = next;
+          if (next >= 15) {
+            handleStopRecording();
+            return 15;
+          }
+          return next;
+        });
+      }, 1000);
+    } catch (err) {
+      showToast('Chưa cấp quyền Micro', 'Vui lòng cho phép trình duyệt truy cập Micro hoặc tải lên file MP3/WAV.', 'warning');
+    }
+  };
 
   const handleAudioFileSelect = (e) => {
     const file = e.target.files?.[0];
@@ -113,8 +218,7 @@ export function TopdooStudioView() {
       return;
     }
 
-    setCloneFileName(file.name);
-    setCloneAudioFile(file);
+    setSampleAudioWithPreview(file, file.name);
     showToast('Đã chọn mẫu', `Đã chọn file: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`, 'info');
   };
 
@@ -163,25 +267,29 @@ export function TopdooStudioView() {
   const handleCloneVoiceSubmit = async (e) => {
     e.preventDefault();
     if (!cloneName.trim()) {
-      showToast('Cảnh báo', 'Vui lòng nhập tên cho giọng nhân bản.', 'warning');
+      showToast('Thiếu tên giọng', 'Vui lòng nhập tên cho giọng nhân bản.', 'warning');
+      return;
+    }
+    if (!cloneAudioFile) {
+      showToast('Chưa có mẫu giọng nói', 'Vui lòng ghi âm bằng Micro hoặc tải lên file âm thanh mẫu (3 - 15 giây) để AI phân tích giọng bạn.', 'warning');
       return;
     }
     setIsCloningVoice(true);
     const res = await cloneVoice({
       voiceName: cloneName,
       sampleAudioBlob: cloneAudioFile,
-      description: cloneDesc || 'Giọng nhân bản tùy chỉnh tạo từ Topdoo Studio',
+      description: cloneDesc || '',
       gender: cloneGender
     });
     setIsCloningVoice(false);
     if (res.success) {
       setCloneName('');
       setCloneDesc('');
-      setCloneFileName('');
-      setCloneAudioFile(null);
-      if (cloneFileInputRef.current) cloneFileInputRef.current.value = '';
+      clearCloneAudio();
+      if (res.profile?.sampleText) {
+        setTtsScript(res.profile.sampleText);
+      }
       setVoiceStudioTab('tts');
-      showToast('Thành công', `Đã tạo giọng nhân bản "${cloneName}" thành công!`, 'success');
     }
   };
 
@@ -805,18 +913,22 @@ export function TopdooStudioView() {
                 gap: 8,
                 padding: '8px 14px',
                 borderRadius: 12,
-                backgroundColor: '#ECFDF5',
-                border: '1px solid #A7F3D0'
+                backgroundColor: voiceboxHealth?.isOnline ? '#ECFDF5' : '#FEF3C7',
+                border: `1px solid ${voiceboxHealth?.isOnline ? '#A7F3D0' : '#FDE68A'}`
               }}>
                 <span style={{
                   width: 8,
                   height: 8,
                   borderRadius: '50%',
-                  backgroundColor: '#10B981',
+                  backgroundColor: voiceboxHealth?.isOnline ? '#10B981' : '#F59E0B',
                   display: 'inline-block'
                 }} />
-                <span style={{ fontSize: 12, fontWeight: 600, color: '#065F46' }}>
-                  Topdoo Voice Engine: Đang hoạt động (&lt; 300ms)
+                <span style={{ fontSize: 12, fontWeight: 600, color: voiceboxHealth?.isOnline ? '#065F46' : '#92400E' }}>
+                  {voiceboxHealth?.checking
+                    ? 'Topdoo Voice Engine: Đang kết nối...'
+                    : voiceboxHealth?.isOnline
+                      ? `Topdoo Neural Voice Engine: Sẵn sàng (${voiceboxHealth.latencyMs || '<300'}ms)`
+                      : 'Topdoo Voice Engine: Chế độ dự phòng'}
                 </span>
                 <button
                   type="button"
@@ -824,7 +936,7 @@ export function TopdooStudioView() {
                   style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', alignItems: 'center', color: '#64748B' }}
                   title="Kiểm tra lại trạng thái máy chủ âm thanh"
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={13} className={voiceboxHealth?.checking ? 'animate-spin' : ''} />
                 </button>
               </div>
             </div>
@@ -907,28 +1019,54 @@ export function TopdooStudioView() {
                               <span style={{ fontSize: 11, color: '#64748B' }}>({p.gender})</span>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={(e) => handlePreviewVoice(e, p)}
-                              title="Nghe thử giọng mẫu"
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 4,
-                                padding: '3px 8px',
-                                borderRadius: 6,
-                                border: '1px solid rgba(124, 58, 237, 0.3)',
-                                backgroundColor: isSelected ? '#7C3AED' : 'rgba(124, 58, 237, 0.08)',
-                                color: isSelected ? '#FFFFFF' : '#7C3AED',
-                                fontSize: 11,
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                transition: 'all 0.15s'
-                              }}
-                            >
-                              <Volume2 size={12} />
-                              <span>Thử giọng</span>
-                            </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <button
+                                type="button"
+                                onClick={(e) => handlePreviewVoice(e, p)}
+                                title="Nghe thử giọng mẫu"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '3px 8px',
+                                  borderRadius: 6,
+                                  border: '1px solid rgba(124, 58, 237, 0.3)',
+                                  backgroundColor: isSelected ? '#7C3AED' : 'rgba(124, 58, 237, 0.08)',
+                                  color: isSelected ? '#FFFFFF' : '#7C3AED',
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  transition: 'all 0.15s'
+                                }}
+                              >
+                                <Volume2 size={12} />
+                                <span>Thử giọng</span>
+                              </button>
+
+                              {p.isCloned && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    deleteVoice(p.id);
+                                  }}
+                                  title="Xóa giọng nhân bản này"
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    padding: 4,
+                                    borderRadius: 6,
+                                    border: '1px solid rgba(239, 68, 68, 0.25)',
+                                    backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                                    color: '#EF4444',
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
+                            </div>
                           </div>
                           <p style={{ margin: '2px 0 6px 0', fontSize: 12, color: '#64748B', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {p.description}
@@ -1153,7 +1291,7 @@ export function TopdooStudioView() {
                       {lastSpeechResult.audioUrl && (
                         <a
                           href={lastSpeechResult.audioUrl}
-                          download={`topdoo_voice_${lastSpeechResult.profile?.id || 'speech'}.wav`}
+                          download={`topdoo_voice_${lastSpeechResult.profile?.id || 'speech'}.${lastSpeechResult.format || 'mp3'}`}
                           style={{
                             display: 'flex',
                             alignItems: 'center',
@@ -1169,7 +1307,7 @@ export function TopdooStudioView() {
                           }}
                         >
                           <Download size={13} />
-                          <span>Tải WAV</span>
+                          <span>Tải {(lastSpeechResult.format || 'mp3').toUpperCase()}</span>
                         </a>
                       )}
                     </div>
@@ -1177,8 +1315,14 @@ export function TopdooStudioView() {
                     {/* Audio Player Controls */}
                     {lastSpeechResult.audioUrl && (
                       <audio
+                        key={lastSpeechResult.audioUrl}
                         src={lastSpeechResult.audioUrl}
                         controls
+                        onPlay={() => {
+                          if (typeof window !== 'undefined' && window.__topdooCurrentAudio && !window.__topdooCurrentAudio.paused) {
+                            window.__topdooCurrentAudio.pause();
+                          }
+                        }}
                         style={{ width: '100%', height: 32, marginTop: 4, outline: 'none' }}
                       />
                     )}
@@ -1244,8 +1388,9 @@ export function TopdooStudioView() {
                       onChange={(e) => setCloneGender(e.target.value)}
                       style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 13, backgroundColor: '#FFFFFF' }}
                     >
-                      <option value="Nữ">Nữ</option>
+                      <option value="auto">Tự động nhận diện</option>
                       <option value="Nam">Nam</option>
+                      <option value="Nữ">Nữ</option>
                     </select>
                   </div>
                 </div>
@@ -1263,38 +1408,132 @@ export function TopdooStudioView() {
                   />
                 </div>
 
-                {/* Audio Upload / Record Box */}
+                {/* Audio Record & Upload Box */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                    Mẫu Âm Thanh (Audio Sample 3 - 10s)
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 8 }}>
+                    Mẫu Âm Thanh Giọng Nói (3 - 15 giây) *
                   </label>
+
+                  {/* Suggested Reading Prompt */}
+                  <div style={{
+                    padding: '10px 14px',
+                    borderRadius: 10,
+                    backgroundColor: '#F5F3FF',
+                    border: '1px solid #DDD6FE',
+                    marginBottom: 12,
+                    fontSize: 12.5,
+                    color: '#4C1D95',
+                    lineHeight: 1.5
+                  }}>
+                    <strong>💡 Câu gợi ý đọc mẫu khi ghi âm:</strong>{' '}
+                    “Xin chào, tôi đang tạo bản sao giọng nói AI cá nhân hóa trên nền tảng Topdoo Studio để phục vụ sản xuất nội dung chuyên nghiệp.”
+                  </div>
+
                   <input
                     type="file"
                     ref={cloneFileInputRef}
-                    accept="audio/*"
+                    accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg"
                     style={{ display: 'none' }}
                     onChange={handleAudioFileSelect}
                   />
-                  <div
-                    style={{
-                      border: '2px dashed #CBD5E1',
-                      borderRadius: 12,
-                      padding: '24px 16px',
-                      textAlign: 'center',
-                      backgroundColor: '#F8FAFC',
-                      cursor: 'pointer',
-                      transition: 'border-color 0.2s ease'
-                    }}
-                    onClick={() => cloneFileInputRef.current?.click()}
-                  >
-                    <UploadCloud size={32} color="#7C3AED" style={{ margin: '0 auto 8px' }} />
-                    <div style={{ fontSize: 13, fontWeight: 600, color: '#1E293B' }}>
-                      {cloneFileName ? `Đã chọn: ${cloneFileName}` : 'Kéo thả file âm thanh (MP3/WAV) vào đây hoặc bấm để chọn'}
-                    </div>
-                    <div style={{ fontSize: 11, color: '#64748B', marginTop: 4 }}>
-                      Khuyến nghị đoạn nói rõ ràng, tối đa 15MB, thời lượng từ 3 đến 10 giây.
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                    {/* Option A: Record directly via Microphone */}
+                    <button
+                      type="button"
+                      onClick={isRecording ? handleStopRecording : handleStartRecording}
+                      style={{
+                        border: `2px solid ${isRecording ? '#EF4444' : '#7C3AED'}`,
+                        borderRadius: 12,
+                        padding: '18px 14px',
+                        textAlign: 'center',
+                        backgroundColor: isRecording ? '#FEF2F2' : '#F5F3FF',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      {isRecording ? (
+                        <Square size={26} color="#EF4444" fill="#EF4444" />
+                      ) : (
+                        <Mic size={28} color="#7C3AED" />
+                      )}
+                      <div style={{ fontSize: 13, fontWeight: 700, color: isRecording ? '#DC2626' : '#5B21B6' }}>
+                        {isRecording ? `Đang ghi âm... (${recordingSeconds}s / 15s) • Bấm Dừng` : 'Ghi Âm Trực Tiếp (Micro)'}
+                      </div>
+                      <div style={{ fontSize: 11, color: '#64748B' }}>
+                        {isRecording ? 'Nói to, rõ ràng vào micro của bạn' : 'Thu giọng trực tiếp không cần tạo file sẵn'}
+                      </div>
+                    </button>
+
+                    {/* Option B: Upload Audio File */}
+                    <div
+                      style={{
+                        border: '2px dashed #CBD5E1',
+                        borderRadius: 12,
+                        padding: '18px 14px',
+                        textAlign: 'center',
+                        backgroundColor: '#F8FAFC',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        transition: 'border-color 0.2s ease'
+                      }}
+                      onClick={() => cloneFileInputRef.current?.click()}
+                    >
+                      <UploadCloud size={28} color="#7C3AED" />
+                      <div style={{ fontSize: 13, fontWeight: 600, color: '#1E293B' }}>
+                        Tải Lên File Âm Thanh
+                      </div>
+                      <div style={{ fontSize: 11, color: '#64748B' }}>
+                        Hỗ trợ MP3, WAV, M4A, WEBM, OGG (tối đa 15MB)
+                      </div>
                     </div>
                   </div>
+
+                  {/* Preview Loaded Sample */}
+                  {samplePreviewUrl && (
+                    <div style={{
+                      marginTop: 12,
+                      padding: '12px 14px',
+                      borderRadius: 10,
+                      backgroundColor: '#ECFDF5',
+                      border: '1px solid #A7F3D0',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 700, color: '#065F46' }}>
+                          ✓ Mẫu đã sẵn sàng: {cloneFileName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={clearCloneAudio}
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color: '#DC2626',
+                            background: '#FFFFFF',
+                            border: '1px solid #FECACA',
+                            borderRadius: 6,
+                            padding: '3px 8px',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          Xóa chọn lại
+                        </button>
+                      </div>
+                      <audio controls src={samplePreviewUrl} style={{ width: '100%', height: 32, outline: 'none' }} />
+                    </div>
+                  )}
                 </div>
 
                 <button

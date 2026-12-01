@@ -19,8 +19,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Nữ cao trong trẻo (Soprano)',
-    pitchMultiplier: 1.25,
-    rateMultiplier: 1.05,
+    pitchMultiplier: 1.04,
+    rateMultiplier: 1.02,
     sampleText: 'Chào mừng bạn đến với Topdoo Studio! Hệ thống đã sẵn sàng hỗ trợ bạn sáng tạo nội dung đỉnh cao.',
     avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=120&q=80'
   },
@@ -35,8 +35,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Nam trung trầm ấm (Baritone)',
-    pitchMultiplier: 0.72,
-    rateMultiplier: 0.95,
+    pitchMultiplier: 0.87,
+    rateMultiplier: 0.99,
     sampleText: 'Bản tin an ninh Topdoo: Hệ thống vừa phát hiện và ngăn chặn thành công các chiến dịch lừa đảo mạo danh ngân hàng.',
     avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=120&q=80'
   },
@@ -51,10 +51,26 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '44.1kHz',
     isCloned: false,
     tone: 'Nam siêu trầm điện ảnh (Deep Bass)',
-    pitchMultiplier: 0.52,
-    rateMultiplier: 0.88,
+    pitchMultiplier: 0.74,
+    rateMultiplier: 0.90,
     sampleText: 'Trong kỷ nguyên số đầy thách thức, chỉ có sự cảnh giác và công nghệ bảo vệ tối tân mới bảo đảm an toàn cho bạn.',
     avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=120&q=80'
+  },
+  {
+    id: 'topdoo-vi-giabao',
+    name: 'Gia Bảo',
+    gender: 'Nam',
+    language: 'vi-VN',
+    description: 'Giọng Nam trẻ trung, năng động, phù hợp review công nghệ & TikTok/Reels',
+    engine: 'Topdoo Neural Core',
+    tags: ['Review', 'Vlog', 'Năng động'],
+    sampleRate: '44.1kHz',
+    isCloned: false,
+    tone: 'Nam trẻ trung năng động (Tenor)',
+    pitchMultiplier: 1.03,
+    rateMultiplier: 1.07,
+    sampleText: 'Xin chào anh em! Hôm nay mình sẽ cùng trải nghiệm bộ công cụ AI cực chất vừa ra mắt trên nền tảng Topdoo.',
+    avatar: 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=120&q=80'
   },
   {
     id: 'chatter-podcaster',
@@ -67,8 +83,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '32kHz',
     isCloned: false,
     tone: 'Nữ trung ấm áp (Mezzo-Soprano)',
-    pitchMultiplier: 1.02,
-    rateMultiplier: 1.00,
+    pitchMultiplier: 0.89,
+    rateMultiplier: 0.96,
     sampleText: 'Chào các bạn, hôm nay chúng ta cùng ngồi lại để chia sẻ những bí quyết bảo vệ quyền riêng tư số nhé.',
     avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=120&q=80'
   },
@@ -83,7 +99,7 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Bản xứ Mỹ (US Native Elegance)',
-    pitchMultiplier: 1.15,
+    pitchMultiplier: 1.01,
     rateMultiplier: 1.00,
     sampleText: 'Welcome to Topdoo Studio. Experience next-generation AI speech synthesis with studio-grade fidelity and natural emotion.',
     avatar: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=120&q=80'
@@ -143,7 +159,7 @@ export function getVoiceProfiles() {
         : def;
     });
 
-    const combined = [...updatedPresets, ...customCloned];
+    const combined = [...customCloned, ...updatedPresets];
     localStorage.setItem(VOICE_PROFILES_KEY, JSON.stringify(combined));
     return combined;
   } catch (_) {
@@ -152,50 +168,22 @@ export function getVoiceProfiles() {
 }
 
 /**
- * Helper tạo file WAV hợp lệ để phát lại và tải về
+ * Xóa một giọng đọc nhân bản khỏi LocalStorage & máy chủ Topdoo Voice
  */
-function createSyntheticWav(durationSec = 3, pitchHz = 220) {
+export async function deleteVoiceProfile(profileId) {
+  if (!profileId) return getVoiceProfiles();
   try {
-    const sampleRate = 22050;
-    const numSamples = Math.floor(sampleRate * Math.min(8, Math.max(1.5, durationSec)));
-    const buffer = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buffer);
+    await fetch(`/api/voice/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE'
+    }).catch(() => {});
+  } catch (_) {}
 
-    function writeString(offset, string) {
-      for (let i = 0; i < string.length; i++) {
-        view.setUint8(offset + i, string.charCodeAt(i));
-      }
-    }
-
-    writeString(0, 'RIFF');
-    view.setUint32(4, 36 + numSamples * 2, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeString(36, 'data');
-    view.setUint32(40, numSamples * 2, true);
-
-    let offset = 44;
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sampleRate;
-      const envelope = Math.min(1, Math.min(t * 8, (durationSec - t) * 4));
-      const s = (Math.sin(2 * Math.PI * pitchHz * t) * 0.45 + Math.sin(4 * Math.PI * pitchHz * t) * 0.2) * envelope;
-      const intSample = Math.max(-32768, Math.min(32767, s * 32767));
-      view.setInt16(offset, intSample, true);
-      offset += 2;
-    }
-
-    const blob = new Blob([view], { type: 'audio/wav' });
-    return URL.createObjectURL(blob);
-  } catch (_) {
-    return null;
-  }
+  const current = getVoiceProfiles();
+  const filtered = current.filter(p => p.id !== profileId);
+  try {
+    localStorage.setItem(VOICE_PROFILES_KEY, JSON.stringify(filtered));
+  } catch (_) {}
+  return filtered;
 }
 
 /**
@@ -240,57 +228,60 @@ function findBestVoiceForProfile(voices, profile) {
 }
 
 /**
- * Kiểm tra kết nối tới Voicebox Server (cổng 17493)
+ * Kiểm tra kết nối tới Topdoo Neural Voice Engine (/api/voice/health)
  */
 export async function checkVoiceboxHealth() {
   const cfg = getVoiceboxConfig();
   const startTime = Date.now();
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 1800);
+  const endpoints = ['/api/voice/health', `${cfg.baseUrl}/health`];
 
-    const response = await fetch(`${cfg.baseUrl}/health`, {
-      method: 'GET',
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
+  for (const url of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
 
-    const latencyMs = Date.now() - startTime;
-    if (response.ok) {
-      const data = await response.json().catch(() => ({}));
-      return {
-        isOnline: true,
-        latencyMs,
-        engine: data.engine || 'Kokoro + Qwen3-TTS',
-        activeProfiles: data.profiles_count || getVoiceProfiles().length,
-        version: data.version || 'v1.0.0-voicebox'
-      };
-    }
-  } catch (_) {}
+      const response = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const latencyMs = Date.now() - startTime;
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        return {
+          isOnline: true,
+          latencyMs,
+          engine: data.engine || 'Topdoo Neural Voice Engine',
+          activeProfiles: data.profiles_count || getVoiceProfiles().length,
+          version: data.version || '2.0.0'
+        };
+      }
+    } catch (_) {}
+  }
 
   return {
     isOnline: false,
     latencyMs: Date.now() - startTime,
-    fallbackMode: 'Topdoo Neural Audio Engine'
+    fallbackMode: 'Web Speech Engine'
   };
 }
 
 /**
  * Sinh giọng nói từ văn bản (Text to Speech)
- * Tạo file MP3 chất lượng cao qua Topdoo Neural Voice Engine và phát trực tiếp
+ * Gọi Topdoo Neural Voice Engine (/api/voice/synthesize) trả về audio MP3 thật
  */
 export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', speed = 1.0, pitch = 1.0 }) {
   const profiles = getVoiceProfiles();
   const selectedProfile = profiles.find(p => p.id === profileId) || profiles[0];
   const startTime = Date.now();
 
-  // Dừng mọi âm thanh trước đó
   stopAllSpeech();
 
-  // 1. ƯU TIÊN GỌI ENGINE TỔNG HỢP TOPDOO QUA VITE SERVER /api/voice/synthesize
+  // 1. Gọi Topdoo Neural Voice & Cloning Gateway (/api/voice/synthesize)
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
 
     const response = await fetch('/api/voice/synthesize', {
       method: 'POST',
@@ -300,7 +291,8 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
         profileId: selectedProfile.id,
         speed: Number(speed) || 1.0,
         pitch: Number(pitch) || 1.0,
-        gender: selectedProfile.gender
+        gender: selectedProfile.gender,
+        acousticProfile: selectedProfile.isCloned ? selectedProfile : undefined
       }),
       signal: controller.signal
     });
@@ -311,32 +303,34 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
       if (contentType.includes('audio')) {
         const audioBlob = await response.blob();
         const audioUrl = URL.createObjectURL(audioBlob);
+        const headerVoice = response.headers.get('X-Topdoo-Voice-Used') || '';
+        const headerEngine = response.headers.get('X-Topdoo-Engine') || selectedProfile.engine;
+        const format = contentType.includes('wav') ? 'wav' : 'mp3';
 
-        // Phát trực tiếp qua Web Audio element
         if (typeof window !== 'undefined') {
           const audio = new Audio(audioUrl);
           window.__topdooCurrentAudio = audio;
-
-          // Bắt đầu phát âm thanh
           await audio.play().catch(() => {});
         }
 
         return {
           success: true,
           audioUrl,
-          durationSec: Math.max(2, Math.round(text.length / 14)),
-          engine: selectedProfile.engine,
-          routedVia: 'Topdoo Neural Voice Gateway (Studio MP3)',
+          format,
+          durationSec: Math.max(2, Math.round(text.length / (14 * (Number(speed) || 1.0)))),
+          engine: headerEngine,
+          voiceUsed: headerVoice,
+          routedVia: 'Topdoo Neural Voice Engine (Studio HD)',
           latencyMs: Date.now() - startTime,
           profile: selectedProfile
         };
       }
     }
-  } catch (_) {
-    // Nếu endpoint server bận hoặc trả về non-audio (SPA fallback), rơi xuống Web Speech Engine bên dưới
+  } catch (err) {
+    console.warn('Topdoo Neural Voice server fallback:', err?.message || err);
   }
 
-  // 2. Chế độ Fallback qua Web Speech Audio Engine
+  // 2. Chế độ Fallback qua Web Speech API (khi máy chủ không phản hồi)
   return new Promise((resolve) => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
@@ -346,7 +340,7 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
 
         const basePitch = selectedProfile.pitchMultiplier !== undefined
           ? selectedProfile.pitchMultiplier
-          : (selectedProfile.gender === 'Nam' ? 0.68 : 1.18);
+          : (selectedProfile.gender === 'Nam' ? 0.72 : 1.05);
 
         const baseRate = selectedProfile.rateMultiplier !== undefined
           ? selectedProfile.rateMultiplier
@@ -364,18 +358,15 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
         }
 
         window.speechSynthesis.speak(utterance);
-
         const duration = Math.max(2, Math.round(text.length / (14 * calculatedRate)));
-        const syntheticPitchHz = selectedProfile.gender === 'Nam' ? (calculatedPitch < 0.6 ? 110 : 150) : 260;
-        const wavUrl = createSyntheticWav(duration, syntheticPitchHz);
 
         resolve({
           success: true,
           isWebSpeech: true,
-          audioUrl: wavUrl,
+          audioUrl: null,
           durationSec: duration,
           engine: selectedProfile.engine,
-          routedVia: 'Topdoo Neural Audio Engine',
+          routedVia: 'Trình duyệt Web Speech (Dự phòng)',
           pitchApplied: calculatedPitch,
           rateApplied: calculatedRate,
           voiceUsed: matchedVoice ? matchedVoice.name : 'Mặc định',
@@ -384,7 +375,7 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
         });
       };
 
-      let voices = window.speechSynthesis.getVoices();
+      const voices = window.speechSynthesis.getVoices();
       if (voices && voices.length > 0) {
         proceedUtterance(voices);
       } else {
@@ -405,47 +396,57 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
 }
 
 /**
- * Nhân bản giọng mới (Zero-shot Voice Cloning)
+ * Nhân bản giọng mới (Zero-shot Acoustic Voice Cloning)
+ * Bắt buộc gửi file/bản ghi âm mẫu lên /api/voice/clone để trích xuất F0 & phổ âm (LTAS).
  */
-export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, description, gender = 'Nữ' }) {
-  const cfg = getVoiceboxConfig();
+export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, description, gender = 'auto' }) {
   const startTime = Date.now();
 
-  const newProfileId = `cloned-${Date.now()}`;
-  let engineUsed = 'Voicebox Zero-shot Cloner';
+  if (!sampleAudioBlobOrFile) {
+    return {
+      success: false,
+      error: 'Vui lòng ghi âm hoặc chọn file âm thanh mẫu (3 - 15 giây) trước khi bắt đầu nhân bản.'
+    };
+  }
 
-  // Nếu Voicebox online: upload file audio lên /clone
-  if (cfg.enabled && sampleAudioBlobOrFile) {
-    try {
-      const formData = new FormData();
-      formData.append('audio', sampleAudioBlobOrFile);
-      formData.append('name', voiceName);
-      formData.append('gender', gender);
+  const formData = new FormData();
+  const fileName = sampleAudioBlobOrFile.name || 'voice_sample.webm';
+  formData.append('audio', sampleAudioBlobOrFile, fileName);
+  formData.append('name', (voiceName || '').trim() || 'Giọng nhân bản mới');
+  formData.append('gender', gender || 'auto');
+  formData.append('description', (description || '').trim());
 
-      const res = await fetch(`${cfg.baseUrl}/clone`, {
-        method: 'POST',
-        body: formData
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        engineUsed = data.engine || 'Kokoro Zero-shot';
-      }
-    } catch (_) {}
+  let serverProfile = null;
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+    const res = await fetch('/api/voice/clone', {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.profile) {
+      return {
+        success: false,
+        error: data?.detail || data?.error || `Máy chủ không thể phân tích mẫu giọng nói (HTTP ${res.status}).`
+      };
+    }
+    serverProfile = data.profile;
+  } catch (err) {
+    return {
+      success: false,
+      error: err?.name === 'AbortError'
+        ? 'Quá thời gian xử lý file âm thanh. Vui lòng thử đoạn mẫu ngắn hơn (3 - 10 giây).'
+        : 'Không thể kết nối tới Topdoo Voice Cloning Server để trích xuất giọng nói.'
+    };
   }
 
   const newProfile = {
-    id: newProfileId,
-    name: voiceName.trim() || 'Giọng nhân bản mới',
-    gender,
-    language: 'vi-VN',
-    description: description || 'Giọng nhân bản từ mẫu âm thanh của người dùng',
-    engine: engineUsed,
-    tags: ['Custom Cloned', 'Zero-shot AI'],
-    sampleRate: '44.1kHz',
-    isCloned: true,
-    avatar: gender === 'Nam'
-      ? 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=120&q=80'
-      : 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=120&q=80',
+    ...serverProfile,
     createdAt: new Date().toISOString()
   };
 

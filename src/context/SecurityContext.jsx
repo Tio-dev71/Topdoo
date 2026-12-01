@@ -47,6 +47,7 @@ import {
   getVoiceProfiles,
   synthesizeSpeech,
   cloneVoiceProfile,
+  deleteVoiceProfile,
   stopAllSpeech
 } from '../services/voiceService';
 import {
@@ -1262,23 +1263,35 @@ export function SecurityProvider({ children }) {
     return result;
   };
 
-  const cloneVoice = async ({ voiceName, sampleAudioBlob, description, gender }) => {
+  const cloneVoice = async ({ voiceName, sampleAudioBlob, description, gender = 'auto' }) => {
     const cost = 20;
     if (creditBalance < cost) {
       showToast('Hết Credit', `Bạn cần tối thiểu ${cost} credits để nhân bản giọng mới.`, 'danger');
       return { success: false, error: 'Insufficient credits' };
     }
 
-    showToast('Voicebox Cloning', 'Đang phân tích âm sắc và nhân bản giọng nói AI...', 'info');
+    showToast('Topdoo Voice Cloning', 'Đang phân tích âm sắc (F0 & phổ âm LTAS) và nhân bản giọng nói...', 'info');
     const result = await cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile: sampleAudioBlob, description, gender });
     if (result.success) {
       const updated = getVoiceProfiles();
       setVoiceProfiles(updated);
       setActiveVoiceProfile(result.profile);
       deductCredits(cost, 'STUDIO_GENERATION', `Zero-shot Voice Clone: ${result.profile.name}`);
-      showToast('Thành công', `Đã nhân bản giọng "${result.profile.name}"! (-${cost} credits)`, 'success');
+      const f0Note = result.profile?.f0Hz ? ` • ${result.profile.gender} (~${Math.round(result.profile.f0Hz)}Hz)` : '';
+      showToast('Nhân bản thành công', `Đã tạo giọng "${result.profile.name}"${f0Note}! (-${cost} credits)`, 'success');
+    } else {
+      showToast('Nhân bản thất bại', result.error || 'Không thể trích xuất giọng nói từ mẫu âm thanh.', 'danger');
     }
     return result;
+  };
+
+  const deleteVoice = async (profileId) => {
+    const updated = await deleteVoiceProfile(profileId);
+    setVoiceProfiles(updated);
+    if (activeVoiceProfile?.id === profileId && updated.length > 0) {
+      setActiveVoiceProfile(updated[0]);
+    }
+    showToast('Đã xóa giọng', 'Đã gỡ bỏ giọng đọc nhân bản khỏi danh sách.', 'info');
   };
 
   const stopVoiceSpeech = () => {
@@ -2279,6 +2292,7 @@ export function SecurityProvider({ children }) {
         updateVoiceboxSettings,
         generateVoiceSpeech,
         cloneVoice,
+        deleteVoice,
         stopVoiceSpeech,
 
         // Studio & Ecosystem Expansion (Phase 3)
