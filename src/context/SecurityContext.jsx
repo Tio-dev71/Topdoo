@@ -1238,7 +1238,6 @@ export function SecurityProvider({ children }) {
       return { success: false, error: 'Insufficient credits' };
     }
 
-    setIsSpeaking(true);
     const result = await synthesizeSpeech({
       text,
       profileId: profileId || activeVoiceProfile?.id || 'kokoro-vi-huyen',
@@ -1247,6 +1246,7 @@ export function SecurityProvider({ children }) {
     });
 
     if (result.success) {
+      setIsSpeaking(true);
       deductCredits(cost, 'STUDIO_GENERATION', `Sinh giọng đọc Topdoo AI (${result.profile?.name})`);
       showToast('Topdoo AI Voice', `Đã sinh giọng thành công cho ${result.profile?.name}! (-${cost} credits)`, 'success');
 
@@ -1258,7 +1258,9 @@ export function SecurityProvider({ children }) {
       }
     } else {
       setIsSpeaking(false);
-      showToast('Lỗi âm thanh', result.error || 'Không thể tạo âm thanh.', 'warning');
+      if (!result.aborted) {
+        showToast('Lỗi âm thanh', result.error || 'Không thể tạo âm thanh.', 'warning');
+      }
     }
     return result;
   };
@@ -1295,7 +1297,7 @@ export function SecurityProvider({ children }) {
   };
 
   const stopVoiceSpeech = () => {
-    stopAllSpeech();
+    stopAllSpeech(true);
     setIsSpeaking(false);
   };
 

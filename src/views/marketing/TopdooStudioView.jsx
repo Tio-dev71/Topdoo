@@ -91,6 +91,7 @@ export function TopdooStudioView() {
   // Voicebox Studio State
   const [voiceStudioTab, setVoiceStudioTab] = useState('tts'); // 'tts' | 'clone' | 'quickstart'
   const [ttsScript, setTtsScript] = useState('Chào mừng bạn đến với Topdoo Studio! Hệ thống đã tích hợp Voicebox AI giúp bạn nhân bản giọng nói và lồng tiếng tự động.');
+  const [hasCustomScript, setHasCustomScript] = useState(false);
   const [ttsSpeed, setTtsSpeed] = useState(1.0);
   const [ttsPitch, setTtsPitch] = useState(1.0);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
@@ -242,7 +243,7 @@ export function TopdooStudioView() {
 
   const handleSelectProfile = (profile) => {
     setActiveVoiceProfile(profile);
-    if (profile.sampleText) {
+    if (!hasCustomScript && profile.sampleText) {
       setTtsScript(profile.sampleText);
     }
   };
@@ -1121,7 +1122,10 @@ export function TopdooStudioView() {
                   {activeVoiceProfile?.sampleText && (
                     <button
                       type="button"
-                      onClick={() => setTtsScript(activeVoiceProfile.sampleText)}
+                      onClick={() => {
+                        setTtsScript(activeVoiceProfile.sampleText);
+                        setHasCustomScript(false);
+                      }}
                       style={{
                         fontSize: 11,
                         fontWeight: 600,
@@ -1149,7 +1153,10 @@ export function TopdooStudioView() {
                   <textarea
                     rows={5}
                     value={ttsScript}
-                    onChange={(e) => setTtsScript(e.target.value)}
+                    onChange={(e) => {
+                      setTtsScript(e.target.value);
+                      setHasCustomScript(true);
+                    }}
                     placeholder="Nhập nội dung cần chuyển thành giọng nói..."
                     style={{
                       width: '100%',
@@ -1229,10 +1236,13 @@ export function TopdooStudioView() {
                     <span>{isSynthesizing ? 'Đang tạo âm thanh...' : `Phát Giọng ${activeVoiceProfile?.name || 'AI'} (-5 credits)`}</span>
                   </button>
 
-                  {isSpeaking && (
+                  {(isSpeaking || isSynthesizing) && (
                     <button
                       type="button"
-                      onClick={stopVoiceSpeech}
+                      onClick={() => {
+                        stopVoiceSpeech();
+                        setIsSynthesizing(false);
+                      }}
                       style={{
                         padding: '12px 18px',
                         borderRadius: 10,

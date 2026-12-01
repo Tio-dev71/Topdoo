@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -32,16 +33,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
+try:
+    from piper.voice import PiperVoice  # type: ignore
+except Exception:
+    PiperVoice = None
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("topdoo-voice")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("TOPDOO_VOICE_DATA_DIR", BASE_DIR / "data"))
+MODELS_DIR = Path(os.environ.get("TOPDOO_VOICE_MODELS_DIR", BASE_DIR.parent / "models"))
+if not MODELS_DIR.exists() and Path("/opt/topdoo-voice/models").exists():
+    MODELS_DIR = Path("/opt/topdoo-voice/models")
 SAMPLES_DIR = DATA_DIR / "samples"
 PROFILES_FILE = DATA_DIR / "profiles.json"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+
+_PIPER_VOICE_CACHE: Optional[Any] = None
 
 # Calibrated reference measurements (empirically measured from Edge Neural voices at 24kHz mono)
 LTAS_BANDS_HZ = [125, 250, 500, 1000, 2000, 3200, 4800, 6500]
@@ -76,9 +87,9 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "vi-VN",
         "base_voice_vi": "vi-VN-HoaiMyNeural",
         "base_voice_en": "en-US-JennyNeural",
-        "pitch_scale": 1.04,
+        "pitch_scale": 1.05,
         "rate_scale": 1.02,
-        "eq_chain": "highpass=f=85,treble=g=2.5:f=3200",
+        "eq_chain": "highpass=f=90,treble=g=2.5:f=3200",
         "engine": "Topdoo Neural Core (HoaiMy Soprano)",
     },
     "kokoro-vi-minh": {
@@ -87,9 +98,9 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "vi-VN",
         "base_voice_vi": "vi-VN-NamMinhNeural",
         "base_voice_en": "en-US-AndrewNeural",
-        "pitch_scale": 0.87,
-        "rate_scale": 0.99,
-        "eq_chain": "highpass=f=65,bass=g=2.5:f=145,equalizer=f=2400:t=q:w=1.2:g=2.0",
+        "pitch_scale": 0.83,
+        "rate_scale": 0.98,
+        "eq_chain": "highpass=f=60,bass=g=3.5:f=135,equalizer=f=2400:t=q:w=1.2:g=2.0",
         "engine": "Topdoo Neural Core (NamMinh Baritone)",
     },
     "qwen-narrator": {
@@ -98,9 +109,9 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "vi-VN",
         "base_voice_vi": "vi-VN-NamMinhNeural",
         "base_voice_en": "en-US-ChristopherNeural",
-        "pitch_scale": 0.74,
-        "rate_scale": 0.90,
-        "eq_chain": "highpass=f=55,bass=g=5.5:f=105,equalizer=f=340:t=q:w=1.0:g=-2.0,treble=g=-2.5:f=4200",
+        "pitch_scale": 0.71,
+        "rate_scale": 0.89,
+        "eq_chain": "highpass=f=50,bass=g=6.0:f=100,equalizer=f=340:t=q:w=1.0:g=-2.0,treble=g=-2.5:f=4000",
         "engine": "Topdoo Studio Master (Deep Cinema)",
     },
     "chatter-podcaster": {
@@ -109,9 +120,9 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "vi-VN",
         "base_voice_vi": "vi-VN-HoaiMyNeural",
         "base_voice_en": "en-US-AriaNeural",
-        "pitch_scale": 0.89,
-        "rate_scale": 0.96,
-        "eq_chain": "highpass=f=75,equalizer=f=200:t=q:w=1.0:g=3.5,treble=g=-2.0:f=5000",
+        "pitch_scale": 0.87,
+        "rate_scale": 0.95,
+        "eq_chain": "highpass=f=75,equalizer=f=190:t=q:w=1.0:g=4.0,treble=g=-2.5:f=4800",
         "engine": "Topdoo Natural Dialogue (Mezzo Warm)",
     },
     "topdoo-vi-giabao": {
@@ -120,9 +131,9 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "vi-VN",
         "base_voice_vi": "vi-VN-NamMinhNeural",
         "base_voice_en": "en-US-BrianNeural",
-        "pitch_scale": 1.03,
-        "rate_scale": 1.07,
-        "eq_chain": "highpass=f=80,equalizer=f=1850:t=q:w=1.2:g=2.5,treble=g=2.0:f=3800",
+        "pitch_scale": 0.94,
+        "rate_scale": 1.06,
+        "eq_chain": "highpass=f=70,bass=g=2.0:f=150,equalizer=f=2200:t=q:w=1.2:g=1.8",
         "engine": "Topdoo Neural Core (Youthful Tenor)",
     },
     "kokoro-en-sarah": {
@@ -131,7 +142,7 @@ PRESET_VOICES: Dict[str, Dict[str, Any]] = {
         "language": "en-US",
         "base_voice_vi": "en-US-AvaMultilingualNeural",
         "base_voice_en": "en-US-JennyNeural",
-        "pitch_scale": 1.01,
+        "pitch_scale": 1.00,
         "rate_scale": 1.00,
         "eq_chain": "highpass=f=80,equalizer=f=2800:t=q:w=1.2:g=1.5",
         "engine": "Topdoo Neural Core (US Native)",
@@ -327,20 +338,51 @@ def build_eq_filter(eq_gains: Optional[List[float]]) -> str:
     return ",".join(parts)
 
 
+def get_piper_voice() -> Optional[Any]:
+    global _PIPER_VOICE_CACHE
+    if _PIPER_VOICE_CACHE is not None:
+        return _PIPER_VOICE_CACHE
+    if PiperVoice is None:
+        return None
+    onnx_path = MODELS_DIR / "vi_VN-vais1000-medium.onnx"
+    if not onnx_path.exists():
+        return None
+    try:
+        _PIPER_VOICE_CACHE = PiperVoice.load(str(onnx_path))
+        logger.info("Loaded offline Piper Vietnamese backup model from %s", onnx_path)
+    except Exception as exc:
+        logger.warning("Failed to load Piper model: %s", exc)
+        return None
+    return _PIPER_VOICE_CACHE
+
+
+def generate_piper_backup(text: str, out_wav: Path) -> bool:
+    voice = get_piper_voice()
+    if voice is None:
+        return False
+    try:
+        with wave.open(str(out_wav), "wb") as wf:
+            voice.synthesize_wav(text, wf)
+        return out_wav.exists() and out_wav.stat().st_size > 200
+    except Exception as exc:
+        logger.warning("Piper backup synthesis error: %s", exc)
+        return False
+
+
 async def generate_edge_tts_audio(text: str, voice_name: str, rate_percent: int, out_path: Path) -> None:
     rate_str = f"{rate_percent:+d}%"
     last_err: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             communicate = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str)
-            await communicate.save(str(out_path))
+            await asyncio.wait_for(communicate.save(str(out_path)), timeout=7.5)
             if out_path.exists() and out_path.stat().st_size > 200:
                 return
         except Exception as exc:
             last_err = exc
             logger.warning("edge-tts attempt %d failed for voice=%s: %s", attempt + 1, voice_name, exc)
-            await asyncio.sleep(0.35 * (attempt + 1))
-    raise RuntimeError(f"Neural TTS service temporarily unavailable: {last_err}")
+            await asyncio.sleep(0.25 * (attempt + 1))
+    raise RuntimeError(f"Neural TTS connection failed after retries: {last_err}")
 
 
 @app.get("/health")
@@ -446,6 +488,7 @@ async def clone_voice(
 
 @app.post("/synthesize")
 async def synthesize_speech(req: SynthesizeRequest) -> Response:
+    req_start = time.time()
     text = sanitize_text_for_tts(req.text)
     is_vi = has_vietnamese_text(text)
 
@@ -454,7 +497,12 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
     cloned = saved_profiles.get(req.profileId) or (req.acousticProfile if req.profileId.startswith("cloned-") else None)
 
     if preset:
-        voice_name = preset["base_voice_vi"] if is_vi else preset["base_voice_en"]
+        eff_gender = preset["gender"]
+        # Keep Vietnamese characters on Vietnamese neural voices unless preset itself is en-US
+        if preset["language"] == "en-US":
+            voice_name = preset["base_voice_vi"] if is_vi else preset["base_voice_en"]
+        else:
+            voice_name = preset["base_voice_vi"]
         pitch_scale = float(preset["pitch_scale"]) * float(np.clip(req.pitch, 0.5, 1.5))
         rate_scale = float(preset["rate_scale"]) * float(np.clip(req.speed, 0.5, 2.0))
         eq_chain = preset["eq_chain"]
@@ -462,60 +510,80 @@ async def synthesize_speech(req: SynthesizeRequest) -> Response:
     elif cloned:
         eff_gender = cloned.get("gender") or req.gender or "Nữ"
         voice_name = cloned.get("baseVoiceVi") or ("vi-VN-NamMinhNeural" if eff_gender == "Nam" else "vi-VN-HoaiMyNeural")
-        if not is_vi:
-            voice_name = cloned.get("baseVoiceEn") or ("en-US-AndrewNeural" if eff_gender == "Nam" else "en-US-AvaMultilingualNeural")
-        base_pitch = float(cloned.get("pitchMultiplier") or (0.88 if eff_gender == "Nam" else 1.0))
+        base_pitch = float(cloned.get("pitchMultiplier") or (0.86 if eff_gender == "Nam" else 1.0))
         pitch_scale = float(np.clip(base_pitch * float(np.clip(req.pitch, 0.5, 1.5)), 0.55, 1.65))
         rate_scale = float(cloned.get("rateMultiplier") or 1.0) * float(np.clip(req.speed, 0.5, 2.0))
         eq_chain = build_eq_filter(cloned.get("eqGains"))
         engine_label = cloned.get("engine") or "Topdoo Zero-Shot Voice Cloner"
     else:
-        # Fallback respecting gender if unknown custom profile ID
         eff_gender = req.gender or "Nữ"
         if eff_gender == "Nam":
-            voice_name = "vi-VN-NamMinhNeural" if is_vi else "en-US-AndrewNeural"
-            pitch_scale = 0.88 * float(np.clip(req.pitch, 0.5, 1.5))
+            voice_name = "vi-VN-NamMinhNeural"
+            pitch_scale = 0.86 * float(np.clip(req.pitch, 0.5, 1.5))
         else:
-            voice_name = "vi-VN-HoaiMyNeural" if is_vi else "en-US-JennyNeural"
+            voice_name = "vi-VN-HoaiMyNeural"
             pitch_scale = 1.02 * float(np.clip(req.pitch, 0.5, 1.5))
         rate_scale = float(np.clip(req.speed, 0.5, 2.0))
         eq_chain = "highpass=f=70"
         engine_label = "Topdoo Neural Core"
 
-    # Clamp rate for Edge-TTS neural prosody and finish remaining factor smoothly if needed
     edge_rate_pct = int(round((np.clip(rate_scale, 0.60, 1.80) - 1.0) * 100))
 
     with tempfile.TemporaryDirectory(prefix="topdoo_tts_") as tmp_dir:
-        raw_mp3 = Path(tmp_dir) / "raw.mp3"
+        raw_audio = Path(tmp_dir) / "raw.mp3"
         final_mp3 = Path(tmp_dir) / "final.mp3"
+        used_piper_fallback = False
 
         try:
-            await generate_edge_tts_audio(text, voice_name, edge_rate_pct, raw_mp3)
+            await generate_edge_tts_audio(text, voice_name, edge_rate_pct, raw_audio)
         except Exception as exc:
-            logger.exception("Synthesis failed")
-            raise HTTPException(status_code=502, detail=str(exc))
+            # Instant offline Piper backup so requests never hang or hit browser single-female fallback
+            backup_wav = Path(tmp_dir) / "piper.wav"
+            if generate_piper_backup(text, backup_wav):
+                raw_audio = backup_wav
+                used_piper_fallback = True
+                # vais1000 is female (~225Hz); shift appropriately if target character is male
+                if eff_gender == "Nam":
+                    pitch_scale = float(np.clip(pitch_scale * 0.62, 0.50, 0.80))
+                engine_label = f"{engine_label} (Local Neural)"
+                logger.info("Used local Piper backup for profile=%s gender=%s pitch_scale=%.3f", req.profileId, eff_gender, pitch_scale)
+            else:
+                logger.exception("Synthesis failed with no backup")
+                raise HTTPException(status_code=502, detail=str(exc))
 
         filters: List[str] = []
         if abs(pitch_scale - 1.0) > 0.015:
-            clamped_p = float(np.clip(pitch_scale, 0.58, 1.65))
+            clamped_p = float(np.clip(pitch_scale, 0.50, 1.65))
             filters.append(f"rubberband=pitch={clamped_p:.3f}:tempo=1.000:formant=preserved:pitchq=quality")
+        if used_piper_fallback and abs(rate_scale - 1.0) > 0.02:
+            filters.append(f"atempo={float(np.clip(rate_scale, 0.5, 2.0)):.3f}")
         if eq_chain:
             filters.append(eq_chain)
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
 
         af_arg = ",".join(filters)
         try:
-            run_ffmpeg(["-i", str(raw_mp3), "-af", af_arg, "-b:a", "128k", str(final_mp3)])
+            run_ffmpeg(["-i", str(raw_audio), "-af", af_arg, "-b:a", "128k", str(final_mp3)])
             audio_bytes = final_mp3.read_bytes()
         except Exception as exc:
-            logger.warning("ffmpeg post-processing failed, returning raw TTS output: %s", exc)
-            audio_bytes = raw_mp3.read_bytes()
+            logger.warning("ffmpeg post-processing failed: %s", exc)
+            if raw_audio.suffix == ".wav":
+                run_ffmpeg(["-i", str(raw_audio), "-b:a", "128k", str(final_mp3)])
+                audio_bytes = final_mp3.read_bytes()
+            else:
+                audio_bytes = raw_audio.read_bytes()
+
+    elapsed_ms = int((time.time() - req_start) * 1000)
+    logger.info(
+        "Synthesized profile=%s gender=%s voice=%s pitch=%.3f piper=%s len=%d bytes=%d ms=%d",
+        req.profileId, eff_gender, voice_name, pitch_scale, used_piper_fallback, len(text), len(audio_bytes), elapsed_ms
+    )
 
     return Response(
         content=audio_bytes,
         media_type="audio/mpeg",
         headers={
-            "X-Topdoo-Voice-Used": voice_name,
+            "X-Topdoo-Voice-Used": "piper-vi-vais1000" if used_piper_fallback else voice_name,
             "X-Topdoo-Pitch-Applied": f"{pitch_scale:.3f}",
             "X-Topdoo-Engine": engine_label,
             "Cache-Control": "no-store",

@@ -19,7 +19,7 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Nữ cao trong trẻo (Soprano)',
-    pitchMultiplier: 1.04,
+    pitchMultiplier: 1.05,
     rateMultiplier: 1.02,
     sampleText: 'Chào mừng bạn đến với Topdoo Studio! Hệ thống đã sẵn sàng hỗ trợ bạn sáng tạo nội dung đỉnh cao.',
     avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=120&q=80'
@@ -35,8 +35,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Nam trung trầm ấm (Baritone)',
-    pitchMultiplier: 0.87,
-    rateMultiplier: 0.99,
+    pitchMultiplier: 0.83,
+    rateMultiplier: 0.98,
     sampleText: 'Bản tin an ninh Topdoo: Hệ thống vừa phát hiện và ngăn chặn thành công các chiến dịch lừa đảo mạo danh ngân hàng.',
     avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=120&q=80'
   },
@@ -51,8 +51,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '44.1kHz',
     isCloned: false,
     tone: 'Nam siêu trầm điện ảnh (Deep Bass)',
-    pitchMultiplier: 0.74,
-    rateMultiplier: 0.90,
+    pitchMultiplier: 0.71,
+    rateMultiplier: 0.89,
     sampleText: 'Trong kỷ nguyên số đầy thách thức, chỉ có sự cảnh giác và công nghệ bảo vệ tối tân mới bảo đảm an toàn cho bạn.',
     avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=120&q=80'
   },
@@ -67,8 +67,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '44.1kHz',
     isCloned: false,
     tone: 'Nam trẻ trung năng động (Tenor)',
-    pitchMultiplier: 1.03,
-    rateMultiplier: 1.07,
+    pitchMultiplier: 0.94,
+    rateMultiplier: 1.06,
     sampleText: 'Xin chào anh em! Hôm nay mình sẽ cùng trải nghiệm bộ công cụ AI cực chất vừa ra mắt trên nền tảng Topdoo.',
     avatar: 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=120&q=80'
   },
@@ -83,8 +83,8 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '32kHz',
     isCloned: false,
     tone: 'Nữ trung ấm áp (Mezzo-Soprano)',
-    pitchMultiplier: 0.89,
-    rateMultiplier: 0.96,
+    pitchMultiplier: 0.87,
+    rateMultiplier: 0.95,
     sampleText: 'Chào các bạn, hôm nay chúng ta cùng ngồi lại để chia sẻ những bí quyết bảo vệ quyền riêng tư số nhé.',
     avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=120&q=80'
   },
@@ -99,7 +99,7 @@ export const DEFAULT_VOICE_PROFILES = [
     sampleRate: '24kHz',
     isCloned: false,
     tone: 'Bản xứ Mỹ (US Native Elegance)',
-    pitchMultiplier: 1.01,
+    pitchMultiplier: 1.00,
     rateMultiplier: 1.00,
     sampleText: 'Welcome to Topdoo Studio. Experience next-generation AI speech synthesis with studio-grade fidelity and natural emotion.',
     avatar: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=120&q=80'
@@ -187,47 +187,6 @@ export async function deleteVoiceProfile(profileId) {
 }
 
 /**
- * Tìm kiếm Voice phù hợp nhất từ danh sách của trình duyệt
- */
-function findBestVoiceForProfile(voices, profile) {
-  if (!voices || voices.length === 0) return null;
-
-  const targetLang = (profile.language || 'vi').toLowerCase();
-  const langPrefix = targetLang.substring(0, 2);
-
-  const langVoices = voices.filter(v => v.lang && v.lang.toLowerCase().includes(langPrefix));
-
-  if (langPrefix === 'en') {
-    const priorityEn = ['samantha', 'victoria', 'karen', 'zira', 'google us english', 'natural', 'daniel'];
-    for (const name of priorityEn) {
-      const match = langVoices.find(v => v.name.toLowerCase().includes(name));
-      if (match) return match;
-    }
-    return langVoices[0] || voices.find(v => v.lang.toLowerCase().includes('en')) || voices[0];
-  }
-
-  // Tiếng Việt
-  if (langVoices.length > 0) {
-    if (profile.gender === 'Nam') {
-      const maleVoice = langVoices.find(v => {
-        const n = v.name.toLowerCase();
-        return n.includes('nam') || n.includes('male') || n.includes('an') || n.includes('quan');
-      });
-      if (maleVoice) return maleVoice;
-    } else {
-      const femaleVoice = langVoices.find(v => {
-        const n = v.name.toLowerCase();
-        return n.includes('linh') || n.includes('mai') || n.includes('female') || n.includes('nu');
-      });
-      if (femaleVoice) return femaleVoice;
-    }
-    return langVoices[0];
-  }
-
-  return voices[0] || null;
-}
-
-/**
  * Kiểm tra kết nối tới Topdoo Neural Voice Engine (/api/voice/health)
  */
 export async function checkVoiceboxHealth() {
@@ -279,9 +238,15 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
   stopAllSpeech();
 
   // 1. Gọi Topdoo Neural Voice & Cloning Gateway (/api/voice/synthesize)
+  let wasAbortedByUser = false;
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    if (typeof window !== 'undefined') {
+      window.__topdooSynthesizeAbort = controller;
+    }
+    const timeoutId = setTimeout(() => {
+      try { controller.abort('timeout'); } catch (_) {}
+    }, 30000);
 
     const response = await fetch('/api/voice/synthesize', {
       method: 'POST',
@@ -297,6 +262,9 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
       signal: controller.signal
     });
     clearTimeout(timeoutId);
+    if (typeof window !== 'undefined' && window.__topdooSynthesizeAbort === controller) {
+      window.__topdooSynthesizeAbort = null;
+    }
 
     if (response.ok) {
       const contentType = response.headers.get('content-type') || '';
@@ -307,15 +275,17 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
         const headerEngine = response.headers.get('X-Topdoo-Engine') || selectedProfile.engine;
         const format = contentType.includes('wav') ? 'wav' : 'mp3';
 
+        let audioElement = null;
         if (typeof window !== 'undefined') {
-          const audio = new Audio(audioUrl);
-          window.__topdooCurrentAudio = audio;
-          await audio.play().catch(() => {});
+          audioElement = new Audio(audioUrl);
+          window.__topdooCurrentAudio = audioElement;
+          await audioElement.play().catch(() => {});
         }
 
         return {
           success: true,
           audioUrl,
+          audioElement,
           format,
           durationSec: Math.max(2, Math.round(text.length / (14 * (Number(speed) || 1.0)))),
           engine: headerEngine,
@@ -327,72 +297,25 @@ export async function synthesizeSpeech({ text, profileId = 'kokoro-vi-huyen', sp
       }
     }
   } catch (err) {
+    if (err?.name === 'AbortError' || err === 'user_cancelled') {
+      wasAbortedByUser = (typeof window !== 'undefined' && window.__topdooUserAbortedSynth === true);
+      if (typeof window !== 'undefined') window.__topdooUserAbortedSynth = false;
+    }
     console.warn('Topdoo Neural Voice server fallback:', err?.message || err);
   }
 
-  // 2. Chế độ Fallback qua Web Speech API (khi máy chủ không phản hồi)
-  return new Promise((resolve) => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+  if (wasAbortedByUser) {
+    return {
+      success: false,
+      aborted: true,
+      error: 'Đã dừng tạo âm thanh theo yêu cầu.'
+    };
+  }
 
-      const proceedUtterance = (voicesList) => {
-        const utterance = new SpeechSynthesisUtterance(text);
-
-        const basePitch = selectedProfile.pitchMultiplier !== undefined
-          ? selectedProfile.pitchMultiplier
-          : (selectedProfile.gender === 'Nam' ? 0.72 : 1.05);
-
-        const baseRate = selectedProfile.rateMultiplier !== undefined
-          ? selectedProfile.rateMultiplier
-          : 1.0;
-
-        const calculatedPitch = Math.max(0.25, Math.min(2.0, basePitch * Number(pitch)));
-        const calculatedRate = Math.max(0.4, Math.min(2.0, baseRate * Number(speed)));
-
-        utterance.pitch = calculatedPitch;
-        utterance.rate = calculatedRate;
-
-        const matchedVoice = findBestVoiceForProfile(voicesList, selectedProfile);
-        if (matchedVoice) {
-          utterance.voice = matchedVoice;
-        }
-
-        window.speechSynthesis.speak(utterance);
-        const duration = Math.max(2, Math.round(text.length / (14 * calculatedRate)));
-
-        resolve({
-          success: true,
-          isWebSpeech: true,
-          audioUrl: null,
-          durationSec: duration,
-          engine: selectedProfile.engine,
-          routedVia: 'Trình duyệt Web Speech (Dự phòng)',
-          pitchApplied: calculatedPitch,
-          rateApplied: calculatedRate,
-          voiceUsed: matchedVoice ? matchedVoice.name : 'Mặc định',
-          latencyMs: Date.now() - startTime,
-          profile: selectedProfile
-        });
-      };
-
-      const voices = window.speechSynthesis.getVoices();
-      if (voices && voices.length > 0) {
-        proceedUtterance(voices);
-      } else {
-        window.speechSynthesis.onvoiceschanged = () => {
-          proceedUtterance(window.speechSynthesis.getVoices());
-        };
-        setTimeout(() => {
-          proceedUtterance(window.speechSynthesis.getVoices());
-        }, 150);
-      }
-    } else {
-      resolve({
-        success: false,
-        error: 'Trình duyệt không hỗ trợ Web Audio hoặc Voice synthesis.'
-      });
-    }
-  });
+  return {
+    success: false,
+    error: 'Máy chủ giọng nói Topdoo AI đang bận hoặc kết nối bị gián đoạn. Vui lòng thử bấm Phát lại.'
+  };
 }
 
 /**
@@ -466,8 +389,15 @@ export async function cloneVoiceProfile({ voiceName, sampleAudioBlobOrFile, desc
 /**
  * Dừng mọi âm thanh đang phát (cả Audio element lẫn Web Speech)
  */
-export function stopAllSpeech() {
+export function stopAllSpeech(isUserAction = false) {
   if (typeof window !== 'undefined') {
+    if (window.__topdooSynthesizeAbort) {
+      try {
+        window.__topdooUserAbortedSynth = isUserAction;
+        window.__topdooSynthesizeAbort.abort('user_cancelled');
+      } catch (_) {}
+      window.__topdooSynthesizeAbort = null;
+    }
     if (window.__topdooCurrentAudio) {
       try {
         window.__topdooCurrentAudio.pause();
